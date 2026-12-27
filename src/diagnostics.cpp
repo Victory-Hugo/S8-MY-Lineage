@@ -21,7 +21,7 @@ std::string regions_table(const Refinement& r) {
     s<<"region\tround\tn\ttrigger\tstrategy\trepeats\tweak\tinternal\tweak_run\thigh_missing_sites"
        "\tvariable_sites\tremoved_in_probe\tcompressed_patterns\tstarts\tseeds\tsources\tscores"
        "\tbest_count\tcommon_by_start\tinternal_splits\tchanged_by_start\tprunes\tspr_improved"
-       "\tbefore\tafter\tgain\taccepted\tstop\tleaf_key\tinput_ranks\n";
+       "\tbefore\tafter\tgain\taccepted\tstop\tleaf_key\tinput_ranks\tpaired_branches\tshared_carriers\tgroup_trials\tgroup_gain\n";
     for (auto& l:r.regions)
         s<<l.id<<'\t'<<l.round<<'\t'<<l.n<<'\t'<<l.trigger<<'\t'<<(l.strategy.empty()?"NA":l.strategy)
          <<'\t'<<l.repeats<<'\t'<<l.weak<<'\t'<<l.inner<<'\t'<<l.streak<<'\t'<<l.high_missing
@@ -29,7 +29,7 @@ std::string regions_table(const Refinement& r) {
          <<'\t'<<list(l.sources)<<'\t'<<list(l.scores)<<'\t'<<l.ties<<'\t'<<list(l.overlaps)
          <<'\t'<<l.splits<<'\t'<<list(l.changes)<<'\t'<<l.prunes<<'\t'<<l.applied<<'\t'<<l.before
          <<'\t'<<l.after<<'\t'<<l.before-l.after<<'\t'<<l.accepted<<'\t'<<l.stop<<'\t'<<l.key
-         <<'\t'<<list(l.input_ranks)<<'\n';
+         <<'\t'<<list(l.input_ranks)<<'\t'<<l.pairs<<'\t'<<l.carriers<<'\t'<<l.group_trials<<'\t'<<l.group_gain<<'\n';
     return std::move(s).str();
 }
 } // namespace

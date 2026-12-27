@@ -76,7 +76,7 @@ Tables tabulate(const Data& d,const Tree& primary,const Constraint* b,const Scan
         if (alt.size()==2)
             edges<<alt[0].delta<<'\t'<<alt[1].delta<<'\t'<<alt[0].legal<<'\t'<<alt[1].legal;
         else edges<<"NA\tNA\tNA\tNA";
-        edges<<'\t'<<alt.size()<<'\t'<<e.n_legal()<<'\t'<<number(e.gap())<<'\t'<<number(e.gap(true))
+        edges<<'\t'<<e.n_alt()<<'\t'<<e.n_legal()<<'\t'<<number(e.gap())<<'\t'<<number(e.gap(true))
              <<'\t'<<e.classification()<<'\t'<<(e.group<0 ? "NA" : label('B',e.group))
              <<'\t'<<choice.protect<<'\t'<<choice.retained<<'\t'
              <<(choice.retained ? std::to_string(choice.rank+1) : "NA")<<'\t'<<choice.reason<<'\n';
@@ -131,11 +131,14 @@ Json metadata(const Options& o,const Data& d,const Constraint* b,const std::stri
             {"all_unknown_sites",d.all_missing},{"skipped_by_reason",d.skipped}}},
         {"score",{{"initial",s.initial},{"pre_spr",s.pre_spr},{"post_spr",s.post_spr},{"post_nni",r.baseline},{"final",f.total}}},
         {"search",{{"mode",mode_name(r.mode)},{"baseline",r.baseline},{"gain",r.baseline-r.best},
+            {"lower_bound",r.bound},{"incompatible_pairs",r.incompatible},{"disjoint_paths",r.pinned},{"bound_reached",r.best==r.bound},
             {"rounds",r.rounds},{"regions",r.regions.size()},{"accepted_regions",r.accepted},
             {"starts",r.starts},{"post_region_passes",r.rescans},{"stop_reason",r.reason},
+            {"regional_stop_reason",r.regional_reason.empty()?Json(nullptr):Json(r.regional_reason)},
             {"diagnostics",o.diagnostics},{"alternatives",r.alternatives.size()},{"detail_omitted",r.dropped},
             {"candidate_evaluations",r.evaluations},{"patterns",r.patterns},{"boundary_reuses",r.cache_hits},
-            {"identical_candidates",r.duplicates},{"bounded",r.bounded},{"prunes",r.spr.prunes},{"scored_destinations",r.spr.scored},
+            {"identical_candidates",r.duplicates},{"repeated_guides",r.repeated_guides},
+            {"reused_starts",r.reused_starts},{"bounded",r.bounded},{"prunes",r.spr.prunes},{"scored_destinations",r.spr.scored},
             {"spr_accepted",r.spr.accepted},{"prunes_with_old",r.spr.prunes_with_old},
             {"spr_accepted_with_old",r.spr.accepted_with_old},{"blocked_destinations",r.spr.rejected_constraints}}},
         {"reorder_rounds",s.reorder_rounds},
@@ -159,9 +162,28 @@ Json metadata(const Options& o,const Data& d,const Constraint* b,const std::stri
             {"nni_s",t.nni},{"refinement_s",r.seconds},{"collapse_s",t.collapse},{"verify_s",t.verify},{"write_s",t.write},
             {"total_s",total},{"overlap","through_spr_s and total_s are cumulative"}}}
     };
+    const auto& ps=r.plateau;
+    info["search"]["plateau"]={{"sweeps",ps.sweeps},{"cuts",ps.cuts},{"ties",ps.ties},
+        {"uphill",ps.uphill},{"improvements",ps.improvements},{"gain",ps.gain},
+        {"destinations",ps.destinations}};
+    const auto& ts=r.tbr;
+    info["search"]["tbr"]={{"sweeps",ts.sweeps},{"cuts",ts.cuts},{"connections",ts.connections},
+        {"improvements",ts.improvements},{"gain",ts.gain}};
+    const auto& as=r.addition;
+    info["search"]["stepwise_addition"]={{"seeds",as.seeds},{"scores",as.scores},{"gain",as.gain}};
+    const auto& bs=r.branch;
+    info["search"]["branch_and_bound"]={{"windows",bs.windows},{"largest",bs.largest},
+        {"complete_windows",bs.complete},{"evaluated",bs.evaluated},{"pruned",bs.pruned},
+        {"blocked",bs.blocked},{"gain",bs.gain},{"whole_tree_exhausted",bs.whole}};
+    const auto& nb=r.neighborhoods;
+    info["search"]["neighborhoods"]={{"inspected",nb.inspected},{"largest",nb.largest},
+        {"skipped",nb.skipped},{"changed",nb.changed},{"topologies",nb.topologies},
+        {"legal",nb.legal},{"variable_patterns",nb.patterns},{"gain",nb.gain},
+        {"whole_tree_exhausted",nb.complete}};
     auto& history=info["search"]["history"]=Json::array();
     for (const auto& l:r.regions) {
-        history.push_back({{"region",l.id},{"round",l.round},{"n",l.n},{"key",l.key},{"trigger",l.trigger},
+        history.push_back({{"region",l.id},{"round",l.round},{"n",l.n},{"key",l.key},{"trigger",l.trigger},{"paired_branches",l.pairs},
+            {"shared_carriers",l.carriers},{"group_trials",l.group_trials},{"group_gain",l.group_gain},
             {"strategy",l.strategy},{"starts",l.starts},{"seeds",l.seeds},{"sources",l.sources},
             {"scores",l.scores},{"best_count",l.ties},{"common",l.overlaps},{"splits",l.splits},
             {"changed_tips",l.changes},{"prunes",l.prunes},{"before",l.before},{"after",l.after},

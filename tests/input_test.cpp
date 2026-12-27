@@ -147,6 +147,42 @@ const std::string header =
     "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n"
     "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\tC\n";
 
+void haploid_rows(const fs::path& file) {
+    std::mt19937 g(9126);
+    for (int n:{15,16,17,23,24,25,32,33,63,64,65,999}) {
+        std::string hdr=header.substr(0,header.find("\tA\tB\tC\n"));
+        for (int i=0;i<n;++i) hdr+="\tP"+std::to_string(i);
+        hdr+='\n';
+        auto fast=hdr,slow=hdr;
+        std::vector<std::string> rows(n);
+        for (int j=0;j<66;++j) {
+            auto left="Y\t"+std::to_string(j+1)+"\t.\tT\tC\t.\tPASS\t.\t";
+            fast+=left+"GT"; slow+=left+"GT:DP";
+            for (int i=0;i<n;++i) {
+                char value=j<3?"01."[j]:"0011."[g()%5];
+                rows[i]+=value=='0'?'T':value=='1'?'C':'N';
+                fast+='\t'; fast+=value;
+                slow+='\t'; slow+=value; slow+=":8";
+            }
+            fast+='\n'; slow+='\n';
+        }
+        write(file,fast,Compression::gzip);
+        auto a=read_data(file);
+        check_matrix(a,rows);
+        write(file,slow,Compression::bgzf);
+        equivalent(a,read_data(file));
+        if (n==33) {
+            // Corrupt every character of the final row, vector lanes
+            // and scalar tail alike, while keeping its byte length fixed.
+            for (int i=0;i<2*n-1;++i) {
+                auto bad=fast;
+                bad[bad.size()-2-i]=i%2?' ':'2';
+                write(file,bad);
+                expect_error(file,2,i%2?"malformed sample columns":"sample P");
+            }
+        }
+    }
+}
 void positive_cases(const fs::path& tiny, const fs::path& file) {
     const auto paired = read_data(tiny / "paired.fa");
     require(paired.sha256 == "987c1286ce6f4ebbf0e83eeb88f268f4744f3d90d2824148a0e3a98200917072",
@@ -439,6 +475,7 @@ int main(int argc, char** argv) try {
     std::cout << "PASS T03 input: identical sequences retain distinct IDs, different masks, "
                  "reactivated columns, all-constant and all-missing columns\n";
     generated_pair(path);
+    haploid_rows(path);
     std::cout << "PASS T04 input: paired, ambiguous, gzip, BGZF, non-first GT, multiple alleles, "
                  "4000 generated sites and independent matrix checks\n";
     negative_cases(tiny, path);

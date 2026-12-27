@@ -1,4 +1,4 @@
-#include "regions.hpp"
+#include "tbr.hpp"
 #include <numeric>
 #include <random>
 
@@ -230,6 +230,12 @@ Regraft regrafts(const Tree& t,const Data& d,const Constraint& b,int x,int p,int
     b.check(t,"before directed SPR");
     return evaluate_cut(t,d,b,x,p,threads,only,all_scores,score(t,d,threads),false);
 }
+std::vector<Edge> detail::legal_stems(const Tree& t,const Data& d,const Constraint& b,int x,int p) {
+    auto row=evaluate_cut(t,d,b,x,p,1,nullptr,false,0,true);
+    std::vector<Edge> stems;
+    for (auto& choice:row.choices) if (choice.legal) stems.push_back(choice.edge);
+    return stems;
+}
 bool spr_step(Tree& t,const Data& d,const Constraint& b,int x,int p,SprStats& stats,
               int threads,const std::vector<Edge>* only) {
     b.check(t,"before directed SPR");
@@ -257,6 +263,125 @@ std::optional<detail::ConstrainedTrial> detail::guided_spr(const Tree& t,const D
     auto candidate=attach(t,x,p,best.edge);
     b.check(candidate,"constrained regional restart");
     return ConstrainedTrial{std::move(candidate),*best.value,r.old>0};
+}
+
+
+// Bounded search on small, conflicting trees. One pass scores *every*
+// legal destination of every oriented binary prune. If trapped, visit
+// distinct tied trees and try a one-step excursion in private scratch
+// space. Only a strict improvement can be returned to the caller.
+std::optional<detail::ConstrainedTrial> detail::plateau_search(
+        const Tree& input,const Data& d,const Constraint& b,Score initial,Score floor,
+        std::uint32_t seed,bool deep,PlateauStats& stats,Progress* progress) {
+    if (input.n>256 || input.n<5 || initial==floor) return {};
+    const auto work=Score(input.n)*input.n*((d.sites.size()+63)/64+1);
+    // Small panels can afford more distinct visits. Cap both visits
+    // and the estimated n^2 times column-word work before any traversal.
+    int visits=deep?24:12;
+    auto passes=std::max<std::size_t>(deep?16:5,(deep?49152:16384)/work);
+    int limit=int(std::min({std::size_t(visits),passes,(deep?12000000:3000000)/work}));
+    if (!limit) return {};
+    std::mt19937 random(seed);
+    std::set<std::string> seen;
+    std::vector<Tree> frontier,excursions;
+    auto canonical=[&](const Tree& t){return parse_newick(newick(t,d),d);};
+    frontier.push_back(canonical(input));
+    seen.insert(newick(input,d));
+    Tree best=input;
+    Score value=initial;
+    int cursor=0,next=0;
+    for (int round=0;round<limit && value>floor;++round) {
+        // NNI can immediately undo an uphill move. Once all neutral
+        // branches have run out, try a second SPR on the unpolished
+        // topology. A search state never costs more than best + 1.
+        bool uphill=cursor==int(frontier.size());
+        if (uphill && next==int(excursions.size())) break;
+        Score current=value+uphill;
+        Tree state=uphill?std::move(excursions[next++]):std::move(frontier[cursor++]);
+        ++stats.sweeps;
+        struct Choice {
+            Edge prune,where;
+            Score value;
+            std::uint32_t order;
+        };
+        std::vector<Choice> moves;
+        std::vector<Edge> cuts;
+        for (int p=state.n;p<state.size();++p) if (state.adj[p].size()==3)
+            for (int x:state.adj[p]) cuts.emplace_back(x,p);
+        auto record=[&](Edge cut,Edge where,Score score) {
+            ++stats.destinations;
+            if (score<=value+1) moves.push_back({cut,where,score,std::uint32_t(random())});
+        };
+        stats.cuts+=int(cuts.size());
+        if (b.bounds.empty() && b.target()==state.n-3 && state.binary()) {
+            auto rows=batch_deltas(state,d,cuts,1,current);
+            for (int i=0;i<int(cuts.size());++i)
+                for (auto [e,delta]:rows[i]) record(cuts[i],e,current+delta);
+        } else for (auto [x,p]:cuts) {
+            auto r=evaluate_cut(state,d,b,x,p,1,nullptr,false,current,false);
+            for (auto& a:r.choices) if (a.legal) record({x,p},a.edge,*a.value);
+        }
+        if (progress) progress->update(round+1);
+        std::sort(moves.begin(),moves.end(),[](const auto& a,const auto& b) {
+            return std::tie(a.value,a.order,a.prune,a.where)<std::tie(b.value,b.order,b.prune,b.where);
+        });
+        int attempts=0,checked=0;
+        for (const auto& a:moves) {
+            if (attempts>=(deep?20:8) || ++checked>128) break;
+            Tree trial=attach(state,a.prune.first,a.prune.second,a.where);
+            auto key=newick(trial,d);
+            if (!seen.insert(key).second) continue;
+            ++attempts;
+            stats.ties+=a.value==value;
+            stats.uphill+=a.value>value;
+            b.check(trial,"plateau candidate");
+            if (a.value>value && !uphill && int(excursions.size())<limit)
+                excursions.push_back(parse_newick(key,d));
+            auto nni=optimize(trial,d,&b,1);
+            if ((nni.changes.empty()?nni.final.total:nni.changes.front().before)!=a.value)
+                throw Error(4,"plateau attachment score mismatch");
+            if (nni.final.total<value) {
+                ++stats.improvements;
+                value=nni.final.total;
+                best=std::move(trial);
+                frontier.clear(); cursor=0;
+                excursions.clear(); next=0;
+                frontier.push_back(canonical(best));
+                seen.insert(newick(best,d));
+                break;
+            }
+            if (nni.final.total!=value || int(frontier.size())>=limit) continue;
+            if (!nni.changes.empty() && !seen.insert(newick(trial,d)).second) continue;
+            frontier.push_back(canonical(trial));
+        }
+    }
+    if (value>=initial) return {};
+
+    return ConstrainedTrial{std::move(best),value,false};
+}
+
+bool detail::batch_step(Tree& t,const Data& d,const std::vector<Edge>& cuts,
+                        SprStats& stats,int threads,Score& value) {
+    auto rows=batch_deltas(t,d,cuts,threads,value);
+    Score best=0;
+    Edge prune{},destination{};
+    stats.prunes+=Score(cuts.size());
+    for (int i=0;i<int(cuts.size());++i) {
+        stats.attempted+=Score(rows[i].size());
+        stats.legal+=Score(rows[i].size());
+        stats.scored+=Score(rows[i].size());
+        for (auto [edge,delta]:rows[i]) if (delta<best) {
+            best=delta; prune=cuts[i]; destination=edge;
+        }
+    }
+    if (best>=0) return false;
+    auto trial=attach(t,prune.first,prune.second,destination);
+    if (score(trial,d,threads)!=value+best) throw Error(4,"batch SPR full score mismatch");
+    trial.validate();
+    t=std::move(trial);
+    ++stats.accepted;
+    value+=best;
+    return true;
 }
 
 bool detail::scored_spr(Tree& t,const Data& d,const Constraint& b,int x,int p,SprStats& stats,

@@ -11,14 +11,21 @@ struct Stats {
     Score repeats{};
     void merge(const Stats& s) {
         weak+=s.weak; inner+=s.inner; old+=s.old; repeats+=s.repeats;
+        // A weak path can stay on either side or cross the shared node.
+        longest=std::max({longest,s.longest,streak+s.streak});
         streak=std::max(streak,s.streak);
-        longest=std::max(longest,s.longest);
+    }
+    void extend(bool internal,bool is_weak,Score changes) {
+        inner+=internal; weak+=is_weak; repeats+=changes;
+        streak=is_weak?streak+1:0;
+        longest=std::max(longest,streak);
     }
 };
 struct Side {
     int lo{},hi{},size{},missing{};
     bool complement{};
     Stats stats;
+    int pairs{},mass{},carriers{};
     int size_inside(const Side& b,int n) const {
         int common=std::max(0,std::min(hi,b.hi)-std::max(lo,b.lo)+1);
         if (complement && b.complement) return n-(hi-lo+1)-(b.hi-b.lo+1)+common;
@@ -86,66 +93,112 @@ bool higher(const Side& a,const Side& b,int metric) {
     if (a.size!=b.size) return a.size>b.size;
     return std::tie(a.lo,a.hi,a.complement)<std::tie(b.lo,b.hi,b.complement);
 }
-// Several independent columns changing on the same two branches can
-// single out a small disputed placement inside a highly resolved clade.
-// Shortlist both the smallest covering region and its next larger scale.
-// This only nominates candidates. All columns retain their original costs.
-std::vector<int> cooccurrences(const std::vector<Side>& sides,const Canonical& c,
-                               const Signals& signals,const Data& d) {
+// Anchor-oriented changes are edges. Represent each by its lower endpoint
+// in the canonical tree. A pair contributes to a side exactly when both
+// edges are strictly inside. Count all pairs at once via their LCAs, so a
+// strong cluster elsewhere cannot evict a secondary cluster before ranking.
+struct Support {
+    int groups{}, mass{};
+    void add(Support s) { groups+=s.groups; mass+=s.mass; }
+    Support operator-(Support s) const { return {groups-s.groups,mass-s.mass}; }
+};
+struct PairCounts {
+    Support endpoints, both, boundary;
+    int enclosed{}, touched{};
+};
+struct Pair { Edge edges; int mass; };
+std::vector<Pair> repeated_pairs(const Canonical& c,const Signals& signals,const Data& d) {
     if (signals.events.empty() || signals.truncated) return {};
     auto events=signals.events;
     std::sort(events.begin(),events.end(),[](Edge a,Edge b){return a.second<b.second;});
-    std::vector<Edge> pairs;
+    // Split one nomination across all pairs at a site (integer units).
+    // This prevents a column with k changes from casting k*(k-1)/2 votes.
+    std::vector<Pair> pairs;
+    auto vertex=[&](int v){return v==c.root?c.anchor:v;};
     for (std::size_t i=0,j;i<events.size();i=j) {
         j=i+1;
         while (j<events.size() && events[j].second==events[i].second) ++j;
-        if (j-i<2 || j-i>4) continue;
+        const int k=int(j-i);
+        if (k<2 || k>8) continue;
         auto& obs=d.sites[events[i].second].counts;
-        int floor=int(std::count_if(obs.begin(),obs.end(),[](int k){return k!=0;}))-1;
-        if (int(j-i)<=floor) continue;
+        int floor=int(std::count_if(obs.begin(),obs.end(),[](int n){return n!=0;}))-1;
+        if (k<=floor) continue;
+        int weight=840/(k*(k-1)/2);
         for (auto a=i;a<j;++a) for (auto b=a+1;b<j;++b)
-            pairs.push_back(ordered(events[a].first,events[b].first));
+            pairs.push_back({ordered(vertex(events[a].first),vertex(events[b].first)),weight});
     }
-    std::sort(pairs.begin(),pairs.end());
-    std::vector<std::pair<int,Edge>> ranked;
-    auto vertex=[&](int v){return v==c.root?c.anchor:v;};
-    auto rank=[&](int v){return Edge{c.lo[vertex(v)],c.hi[vertex(v)]};};
+    if (pairs.size()<2) return {};
+    std::sort(pairs.begin(),pairs.end(),[](const Pair& a,const Pair& b){return a.edges<b.edges;});
+
+    std::size_t retained=0;
     for (std::size_t i=0,j;i<pairs.size();i=j) {
         j=i+1;
-        while (j<pairs.size() && pairs[j]==pairs[i]) ++j;
+        Support votes{1,pairs[i].mass};
+        while (j<pairs.size() && pairs[j].edges==pairs[i].edges) votes.mass+=pairs[j++].mass;
         if (j-i<2) continue;
-        auto [x,y]=pairs[i];
-        if (rank(y)<rank(x)) std::swap(x,y);
-        ranked.push_back({int(j-i),{vertex(x),vertex(y)}});
+        pairs[retained++]={pairs[i].edges,votes.mass};
     }
-    std::sort(ranked.begin(),ranked.end(),[&](const auto& a,const auto& b) {
-        if (a.first!=b.first) return a.first>b.first;
-        return std::pair{rank(a.second.first),rank(a.second.second)}<
-               std::pair{rank(b.second.first),rank(b.second.second)};
-    });
-    std::vector<int> out;
-    if (ranked.size()>24) ranked.resize(24);
-    for (auto [count,edge]:ranked) {
+    pairs.resize(retained);
+    return pairs;
+}
+
+std::vector<PairCounts> cooccurrences(const Canonical& c,const Signals& signals,const Data& d) {
+    auto pairs=repeated_pairs(c,signals,d);
+    auto carriers=shared_carriers(d,c,&signals);
+    if (pairs.empty() && carriers.empty()) return {};
+    // Heavy paths give logarithmic LCA queries with linear scratch space.
+    const auto n=c.parent.size();
+    std::vector<int> head(n),depth(n);
+    head[c.root]=c.root;
+    auto paths=[&](int u) {
+        int h=c.children[u].front();
+        for (int v:c.children[u]) if (c.hi[v]-c.lo[v]>c.hi[h]-c.lo[h]) h=v;
+        for (int v:c.children[u]) {
+            depth[v]=depth[u]+1;
+            head[v]=v==h?head[u]:v;
+        }
+    };
+    paths(c.root);
+    for (auto it=c.inner.rbegin();it!=c.inner.rend();++it) paths(*it);
+    auto lca=[&](int x,int y) {
+        while (head[x]!=head[y]) {
+            if (depth[head[x]]<depth[head[y]]) std::swap(x,y);
+            x=c.parent[head[x]];
+        }
+        return depth[x]<depth[y]?x:y;
+    };
+    std::vector<PairCounts> counts(n);
+    for (auto [edge,mass]:pairs) {
+        Support votes{1,mass};
         auto [x,y]=edge;
-        std::array<int,5> best{-1,-1,-1,-1,-1};
-        for (int i=0;i<int(sides.size());++i) {
-            const auto& s=sides[i];
-            auto interior=[&](int v) {
-                bool below=c.lo[v]>=s.lo && c.hi[v]<=s.hi;
-                return s.complement?!below:below && (c.lo[v]!=s.lo || c.hi[v]!=s.hi);
-            };
-            if (!interior(x) || !interior(y)) continue;
-            int& k=best[scale(s.size)];
-            if (k<0 || s.size<sides[k].size ||
-                (s.size==sides[k].size && higher(s,sides[k],0))) k=i;
-        }
-        int added=0;
-        for (int k:best) if (k>=0 && added<2) {
-            if (std::find(out.begin(),out.end(),k)==out.end()) out.push_back(k);
-            ++added;
-        }
+        int u=lca(x,y);
+        counts[x].endpoints.add(votes);
+        counts[y].endpoints.add(votes);
+        counts[u].both.add(votes);
+        if (x==u || y==u) counts[u].boundary.add(votes);
     }
-    return out;
+    // An interval containing q carriers contains q-1 adjacent pairs
+    // in their DFS order. Sum one per carrier minus one per pair LCA
+    // to count groups touching each subtree exactly once. A complement
+    // encloses every group that does not touch the excluded subtree.
+    for (auto& g:carriers) {
+        auto& ids=g.ids;
+        std::sort(ids.begin(),ids.end(),[&](int a,int b){return c.rank[a]<c.rank[b];});
+        ++counts[lca(ids.front(),ids.back())].enclosed;
+        for (int v:ids) ++counts[v].touched;
+        for (std::size_t j=1;j<ids.size();++j) --counts[lca(ids[j-1],ids[j])].touched;
+    }
+    auto merge=[&](int u) {
+        for (int v:c.children[u]) {
+            counts[u].both.add(counts[v].both);
+            counts[u].endpoints.add(counts[v].endpoints);
+            counts[u].enclosed+=counts[v].enclosed;
+            counts[u].touched+=counts[v].touched;
+        }
+    };
+    for (int u:c.inner) merge(u);
+    merge(c.root);
+    return counts;
 }
 } // namespace
 
@@ -161,45 +214,53 @@ std::vector<Region> select_regions(const Tree& t,const Data& d,const Constraint*
         sub[i].repeats=signals.repeats[i==c.anchor ? c.root:i];
     }
     const auto missing=missing_sites(t,d,c,leaf);
+    const auto pairs=cooccurrences(c,signals,d);
     std::vector<bool> weak(t.size());
     for (const auto& e:scan.edges) weak[e.v]=e.gap().value_or(0)<=1;
     for (int v:c.inner) {
         auto& s=sub[v];
         for (int x:c.children[v]) s.merge(sub[x]);
-        s.repeats+=signals.repeats[v];
-        ++s.inner; s.weak+=weak[v];
-        s.streak=weak[v]?s.streak+1:0;
-        s.longest=std::max(s.longest,s.streak);
+        s.extend(true,weak[v],signals.repeats[v]);
     }
     auto& all=sub[c.root];
     for (int x:c.children[c.root]) all.merge(sub[x]);
-    // Track the longest path of consecutive weak edges towards the
-    // complement as well. At a high-degree vertex retain two best lengths.
-    std::vector<int> up(t.size());
+    // Merge the parent component and all siblings for each complement.
+    // Prefix and suffix scans keep this linear even at a polytomy. A
+    // strong or terminal boundary ends a streak but cannot erase an
+    // internal weak path already present on that side of the split.
+    std::vector<Stats> up(t.size());
     std::vector<Side> sides;
     std::vector<int> order{c.root};
     for (std::size_t i=0;i<order.size();++i) {
-        int p=order[i],first=up[p],second=0;
+        int p=order[i];
+        Stats prefix=up[p],suffix;
         for (int v:c.children[p]) {
-            int length=sub[v].streak;
-            if (length>=first) { second=first; first=length; }
-            else second=std::max(second,length);
+            up[v]=prefix;
+            prefix.merge(sub[v]);
+        }
+        for (auto it=c.children[p].rbegin();it!=c.children[p].rend();++it) {
+            int v=*it;
+            up[v].merge(suffix);
+            up[v].extend(!t.leaf(v),weak[v],signals.repeats[v==c.anchor?c.root:v]);
+            suffix.merge(sub[v]);
         }
         for (int v:c.children[p]) {
             if (!t.leaf(v)) order.push_back(v);
-            up[v]=weak[v]?1+(sub[v].streak==first ? second:first):0;
             int k=c.hi[v]-c.lo[v]+1;
-            if (k>=4 && k<=4096)
-                sides.push_back({c.lo[v],c.hi[v],k,missing[v].first,false,sub[v]});
-            if (t.n-k>=4 && t.n-k<=4096) {
-                Stats a;
-                a.repeats=all.repeats-sub[v].repeats+signals.repeats[v==c.anchor?c.root:v];
-                a.weak=all.weak-sub[v].weak+weak[v];
-                a.inner=all.inner-sub[v].inner+!t.leaf(v);
-                a.old=all.old-sub[v].old;
-                a.longest=up[v];
-                sides.push_back({c.lo[v],c.hi[v],t.n-k,missing[v].second,true,a});
+            Support below{},above{};
+            int inner=0,outer=0;
+            if (!pairs.empty()) {
+                auto& h=pairs[v];
+                below=h.both-h.boundary;
+                // Subtract the union of the two endpoint sets.
+                above=pairs[c.root].both-(h.endpoints-h.both);
+                inner=h.enclosed;
+                outer=pairs[c.root].enclosed-h.touched;
             }
+            if (k>=4 && k<=4096)
+                sides.push_back({c.lo[v],c.hi[v],k,missing[v].first,false,sub[v],below.groups,below.mass+840*inner,inner});
+            if (t.n-k>=4 && t.n-k<=4096)
+                sides.push_back({c.lo[v],c.hi[v],t.n-k,missing[v].second,true,up[v],above.groups,above.mass+840*outer,outer});
         }
     }
     // Re-express earlier choices in the current DFS ranks after topology
@@ -230,11 +291,14 @@ std::vector<Region> select_regions(const Tree& t,const Data& d,const Constraint*
         std::sort(ids.begin(),ids.end());
         if (seen.contains(ids)) return false;
         const auto& a=s.stats;
-        out.push_back({std::move(ids),a.old,a.weak,a.inner,s.missing,a.longest,a.repeats,source});
+        out.push_back({std::move(ids),a.old,a.weak,a.inner,s.missing,a.longest,a.repeats,source,s.pairs,s.carriers});
         return true;
     };
     // A whole-alignment restart is independent of the nontrivial edge sides.
-    if (t.n<=4096) append({1,t.n,t.n,missing[c.root].first,false,all},"whole");
+    if (t.n<=4096) {
+        auto support=pairs.empty()?PairCounts{}:pairs[c.root];
+        append({1,t.n,t.n,missing[c.root].first,false,all,support.both.groups,0,support.enclosed},"whole");
+    }
     std::array<std::array<std::vector<int>,5>,4> queue;
     for (int j=0;j<4;++j) {
         for (int i=0;i<int(sides.size());++i) queue[j][scale(sides[i].size)].push_back(i);
@@ -252,9 +316,38 @@ std::vector<Region> select_regions(const Tree& t,const Data& d,const Constraint*
                 5*a.size_inside(s,t.n)>=4*std::min(a.size,s.size)) return false;
         return true;
     };
-    for (int k:cooccurrences(sides,c,signals,d)) {
-        if (int(out.size())>=budget || chosen.size()==3) break;
-        if (unique(sides[k]) && append(sides[k],"paired_changes")) chosen.push_back(sides[k]);
+    // If all candidates share the smallest scale, an isolated pair
+    // could otherwise veto every larger side through the 80% rule.
+    // Adaptive reserves a broad restart. A subsequent, deeper stage
+    // can instead prioritize the concentrated hotspots on that scale.
+    if (scale(t.n)==0 && budget<=16 && int(out.size())<budget) {
+        for (auto j=queue[0][0].rbegin();j!=queue[0][0].rend();++j) {
+            auto& s=sides[*j];
+            if (unique(s) && append(s,signal_name[0])) {
+                chosen.push_back(s);
+                break;
+            }
+        }
+    }
+    std::vector<int> hotspots;
+    for (int i=0;i<int(sides.size());++i) if (sides[i].mass) hotspots.push_back(i);
+    // Balance concentrated signal against several weaker pairs in a wider
+    // clade. The pseudocount avoids over-favouring a single tiny side.
+    std::sort(hotspots.begin(),hotspots.end(),[&](int x,int y) {
+        auto& a=sides[x]; auto& b=sides[y];
+        auto density=[](const Side& a) {return double(a.mass)*a.mass/(16+a.size);};
+        if (density(a)!=density(b)) return density(a)>density(b);
+        if (a.pairs!=b.pairs) return a.pairs>b.pairs;
+        return higher(a,b,0);
+    });
+    int quota=std::clamp(budget/2,1,16);
+    // Cover independent hotspots before spending slots on nested scales.
+    for (bool disjoint:{true,false}) for (int k:hotspots) {
+        if (int(out.size())>=budget || int(chosen.size())>=quota) break;
+        auto& s=sides[k];
+        if (disjoint && std::any_of(chosen.begin(),chosen.end(),
+                [&](const Side& a){return a.size_inside(s,t.n)>0;})) continue;
+        if (unique(s) && append(s,s.pairs?"paired_changes":"shared_carriers")) chosen.push_back(s);
     }
     for (int i=0,misses=0;int(out.size())<budget && misses<20;++i) {
         int j=i%4,bin=4-(i%5);
@@ -319,6 +412,10 @@ std::uint32_t start_seed(std::uint32_t seed,std::uint64_t region,int i) {
 std::vector<Edge> priority_cuts(const Tree& t,const Data& d,const Signals& s,const std::vector<int>* restrict,
                                 const std::vector<int>& instability) {
     Canonical c(t,d);
+    std::vector<Score> paired(t.size());
+    for (auto [e,mass]:repeated_pairs(c,s,d)) {
+        paired[e.first]+=mass; paired[e.second]+=mass;
+    }
     struct Cut { Edge edge; Score repeat; int size,unstable,rank,direction; };
     std::vector<Cut> cuts;
     std::vector<int> inside(t.size()),sensitive(t.size());
@@ -331,7 +428,9 @@ std::vector<Edge> priority_cuts(const Tree& t,const Data& d,const Signals& s,con
     for (int v=0;v<t.size();++v) if (v!=c.root && t.active(v)) {
         int p=c.parent[v], k=c.hi[v]-c.lo[v]+1;
         int child=v==c.anchor?c.root:v;
-        Score repeat=s.repeats[child];
+        // Evidence from the same two branches in independent columns
+        // deserves a cut even when many isolated sites change elsewhere.
+        Score repeat=s.repeats[child]+(paired[v]+209)/420;
         if (!s.potential.empty()) {
             if (!s.potential[child]) continue;
             repeat+=s.potential[child];

@@ -61,7 +61,7 @@ Json process(const fs::path& in,const std::string& tag,Args extra={},int rc=0) {
     auto j=Json::parse(read(dir/"run.json"));
     auto& t=j.at("topology");
     auto& s=j.at("score");
-    need(j["status"]=="ok" && j.at("program")=="🧬MY-Lineage" && j.at("version")=="0.2.0" &&
+    need(j["status"]=="ok" && j.at("program")=="🧬MY-Lineage" && j.at("version")==EXPECTED_VERSION &&
          t["leaf_set_ok"] && t["subset_ok"] &&
          j.at("nni").at("legal_negative_final")==0 && s.at("post_spr")<=s.at("pre_spr") &&
          s.at("final")<=s.at("post_spr") && t.at("primary_splits")==j.at("nni").at("evaluated_edges_final"),

@@ -45,7 +45,7 @@ std::istringstream verified(const fs::path& file,const char* fingerprint) {
 }
 Manifest source_files(const fs::path& root) {
     auto files=verified(root/"tools/release-files.txt",
-        "f7d2013cff158d23e816e96f811375bd4df25bea26a2becc714d872095395c52");
+        "a6077086661a09859f9f2b5e9bbe5f1060174e0be3ac30ca1eff457e732b208d");
     auto fixtures=verified(root/"tools/release-fixtures.sha256",
         "e4a7a853047f48d3851ab7defda7d41c2c54350e5f75010251272240bc987df0");
     Manifest expected;
@@ -100,6 +100,11 @@ void check_tree(const fs::path& root,Manifest expected,Manifest* binary_files) {
         const bool command=name==entry_point;
         if(command!=contents.starts_with("\177ELF")) reject();
         if(command && (entry.status().permissions()&fs::perms::owner_exec)==fs::perms::none) reject();
+        if(command && contents.find(MY_PROGRAM_NAME " " MY_VERSION " (Delphy MP ")==std::string::npos)
+            throw std::runtime_error("package binary does not match " MY_PROGRAM_NAME " " MY_VERSION);
+        if(source && name=="CMakeLists.txt" &&
+           contents.find("\nproject(MY-Lineage VERSION " MY_VERSION " LANGUAGES CXX)\n")==std::string::npos)
+            throw std::runtime_error("package source does not match version " MY_VERSION);
         ++count;
     }
     if(!expected.empty()) throw std::runtime_error("missing release file: "+expected.begin()->first);

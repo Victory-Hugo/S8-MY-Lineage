@@ -1,5 +1,16 @@
 // Only work on private copies. Never edit the original fixture set.
 #include <cstdlib>
+#ifdef PACKAGE_PROBE
+#include <cstdio>
+#include <cstring>
+int main(int argc,char** argv) {
+    if(argc!=2 || std::strcmp(argv[1],"--version")) return 2;
+    constexpr auto revision="0000000000000000000000000000000000000000)";
+    if(std::getenv("MY_TEST_OLD_VERSION")) std::printf(MY_PROGRAM_NAME " 0.0.0 (Delphy MP %s\n",revision);
+    else std::printf(MY_PROGRAM_NAME " " MY_VERSION " (Delphy MP %s\n",revision);
+    return std::getenv("MY_TEST_VERSION_ERROR")?3:0;
+}
+#else
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -9,7 +20,7 @@
 #include <unistd.h>
 namespace fs=std::filesystem;
 int main(int argc,char** argv) try {
-    if(argc!=4) throw std::runtime_error("package_test CHECKER SOURCE SCRATCH");
+    if(argc!=5) throw std::runtime_error("package_test CHECKER SOURCE SCRATCH PROBE");
     fs::path root=argv[2];
     auto path=(fs::path(argv[3])/"release-check-XXXXXX").string();
     if(!mkdtemp(path.data())) throw std::runtime_error("cannot create package test scratch");
@@ -30,7 +41,6 @@ int main(int argc,char** argv) try {
         fs::copy(root/"licenses",(base==src?src:share)/"licenses",fs::copy_options::recursive);
     }
     fs::copy_file(root/"CMakeLists.txt",src/"CMakeLists.txt");
-    // Isolate the fixture policy from build-path checks for sanitizer binaries.
     auto command=bin/"bin/🧬MY-Lineage";
     std::ofstream(command)<<"\177ELFtest-only entry point";
     fs::permissions(command,fs::perms::owner_exec,fs::perm_options::add);
@@ -45,6 +55,8 @@ int main(int argc,char** argv) try {
         if(waitpid(child,&rc,0)!=child || !WIFEXITED(rc) || WEXITSTATUS(rc)!=expected)
             throw std::runtime_error(what);
     };
+    check(1,"unversioned ELF file accepted");
+    fs::copy_file(argv[4],command,fs::copy_options::overwrite_existing);
     check(0,"unmodified fixture set refused");
     for(auto path:{src/"tests/extra.csv",src/"docs/extra.FA",bin/"docs/leaves.txt",
                    src/"third_party/result.txt",src/"tools/backup.cpp",share/"licenses/extra.txt"}) {
@@ -85,11 +97,12 @@ int main(int argc,char** argv) try {
     std::ofstream(shim/"gzip")<<"#!/bin/sh\nexit 9\n";
     fs::permissions(shim/"gzip",fs::perms::owner_exec,fs::perm_options::add);
     auto build=fs::absolute(argv[1]).parent_path();
-    auto package=[&](bool fail_compression,int expected) {
+    auto package=[&](bool fail_compression,int expected,const char* flag=nullptr) {
         pid_t child=fork();
         if(child<0) throw std::runtime_error("fork failed");
         if(!child) {
             if(chdir(src.c_str())) _exit(126);
+            if(flag && setenv(flag,"1",1)) _exit(126);
             if(fail_compression && setenv("PATH",(shim.string()+":/usr/bin:/bin").c_str(),1)) _exit(126);
             execlp("bash","bash","tools/package.sh",build.c_str(),stage.c_str(),output.c_str(),nullptr);
             _exit(127);
@@ -99,6 +112,9 @@ int main(int argc,char** argv) try {
             throw std::runtime_error("incorrect package exit status");
         check(0,"publisher left temporary files in extracted source");
     };
+    package(false,1,"MY_TEST_OLD_VERSION");
+    package(false,1,"MY_TEST_VERSION_ERROR");
+    if(!fs::is_empty(shipped)) throw std::runtime_error("incorrect executable was published");
     package(true,9);
     if(!fs::is_empty(shipped)) throw std::runtime_error("failed package was published");
     package(false,0);
@@ -107,7 +123,7 @@ int main(int argc,char** argv) try {
     if(!fs::exists(output/"sentinel") || !fs::exists(output/"SHA256SUMS") ||
        std::distance(fs::directory_iterator(shipped),fs::directory_iterator{})!=1)
         throw std::runtime_error("repack overwrote destination or left temporary files");
-    std::cout<<"PASS packaging interruption, clean extracted source and no overwrite\n";
+    std::cout<<"PASS wrong version, failed version probe, packaging interruption, clean source and no overwrite\n";
     std::ofstream(tiny/"input.fa")<<">synthetic\nACGT\n";
     check(1,"unapproved file accepted");
     fs::remove(tiny/"input.fa");
@@ -133,3 +149,4 @@ int main(int argc,char** argv) try {
     std::cout<<"PASS release paths, vendor integrity, matching documents and executable permissions\n";
     return 0;
 } catch(const std::exception& e) {std::cerr<<"package_test: "<<e.what()<<'\n';return 1;}
+#endif

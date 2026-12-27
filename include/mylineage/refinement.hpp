@@ -23,6 +23,8 @@ struct RegionLog {
     std::vector<int> overlaps, changes, input_ranks;
     std::vector<std::string> sources;
     int common{}, splits{};
+    int pairs{},carriers{},group_trials{};
+    Score group_gain{};
 };
 struct Diagnostic {
     int region{};
@@ -40,13 +42,43 @@ struct Candidate {
     std::string source;
     std::string signature;
 };
+struct NeighborhoodStats {
+    int inspected{}, skipped{}, changed{}, largest{};
+    std::int64_t topologies{}, legal{}, patterns{};
+    Score gain{};
+    bool complete{};
+};
+struct PlateauStats {
+    int sweeps{},cuts{},ties{},uphill{},improvements{};
+    Score destinations{},gain{};
+};
+struct TbrStats {
+    int sweeps{}, cuts{}, improvements{};
+    Score connections{}, gain{};
+};
+struct BranchStats {
+    int windows{}, complete{}, largest{};
+    Score evaluated{}, pruned{}, blocked{}, gain{};
+    bool whole{};
+};
+struct AdditionStats {
+    std::vector<std::uint32_t> seeds;
+    std::vector<Score> scores;
+    Score gain{};
+};
 struct Refinement {
     SearchMode mode{SearchMode::fast};
-    Score baseline{}, best{};
+    Score baseline{}, best{}, bound{};
+    int incompatible{}, pinned{}, repeated_guides{}, reused_starts{};
+    NeighborhoodStats neighborhoods;
+    PlateauStats plateau;
+    TbrStats tbr;
+    BranchStats branch;
+    AdditionStats addition;
     int rounds{}, accepted{}, rescans{}, starts{}, peak_workers{1};
     std::int64_t evaluations{}, patterns{}, bounded{}, cache_hits{}, dropped{}, duplicates{};
     double seconds{};
-    std::string reason;
+    std::string reason,regional_reason;
     std::vector<RegionLog> regions;
     std::vector<Diagnostic> diagnostics;
     std::vector<Candidate> alternatives;
@@ -62,7 +94,7 @@ struct Differences {
 };
 Differences differences(const Tree& reference,const Tree& other,const Data& d);
 void report(Refinement&,Diagnostic row);
-std::vector<int> column_steps(const Tree&,const Data&,int threads,Score expected);
+std::vector<int> column_steps(const Tree&,const Data&,int threads,std::optional<Score> expected);
 void clusters(Refinement&,const Tree&,const Data&,const Scan&,int threads);
 struct Signals {
     // Indexed by the child in an orientation from the canonical anchor leaf.
@@ -70,7 +102,11 @@ struct Signals {
     std::vector<Edge> events; // (child, original column) in informative columns
     bool truncated{};
 };
-Signals characterize(const Tree&,const Data&,int anchor,int threads,bool events,Score expected,bool bound=false);
+struct SignalOptions {
+    bool events{}, bounds{}, recurrent_only{};
+    const std::vector<Base>* settled{};
+};
+Signals characterize(const Tree&,const Data&,int anchor,int threads,Score expected,SignalOptions);
 struct Panel {
     Data data;
     std::vector<int> sites; // indices in the original data

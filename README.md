@@ -1,8 +1,8 @@
-# 🧬MY-Lineage 0.2.0
+# 🧬MY-Lineage 0.2.1
 
 🧬MY-Lineage 将一份已对齐的 FASTA 或单一 contig 的联合 VCF 转成两棵无支长 Newick 树。主树在旧约束允许的范围内充分解析，折叠树从主树收缩缺少局部优势的内边。可用旧树增样，输入矩阵须同时包含全部旧样本和新增样本。
 
-**0.2.0 新增局部搜索和可比较的备选树。** 用 `--search adaptive --diagnostics` 自动寻找有争议的区域，查看哪些样本的接入位置发生变化，以及哪些位点造成分差。正式主树只接受全量原始数据上严格降低简约步数的调整。复现旧版时使用 `--search fast`。详见 [搜索模式和候选树比较](docs/search.md)。
+**0.2.1 加强了对局部冲突的搜索。** 用 `--search adaptive --diagnostics` 查找多列共同支持的样本集合，查看备选树、接入位置变化和逐位点分差。用 `--search thorough` 进一步检查小树和难以优化的局部结构。两种模式只接受能在原始保留列上严格降低全树简约步数的更新。默认仍为 `fast`。详见 [搜索模式和候选树比较](docs/search.md)。
 
 每次只分析一个标记。chrY、mtDNA 分开运行同一个命令。程序不推断标记类型，不做上游质控、拼接、定年或支持概率估计。适合已经确定每个位置单一碱基或未知状态的输入。
 
@@ -18,8 +18,8 @@
 
 ```bash
 sha256sum -c SHA256SUMS
-tar -xzf MY-Lineage-0.2.0-linux-x86_64.tar.gz
-cd MY-Lineage-0.2.0-linux-x86_64
+tar -xzf MY-Lineage-0.2.1-linux-x86_64.tar.gz
+cd MY-Lineage-0.2.1-linux-x86_64
 export PATH="$PWD/bin:$PATH"
 🧬MY-Lineage --version
 ldd bin/🧬MY-Lineage
@@ -109,7 +109,7 @@ env -u NO_COLOR 🧬MY-Lineage --help
 
 用 `edges.tsv` 的 `lo..hi` 选取 `primary_dfs_rank` 在闭区间内的叶，即得该边不含最小 ID 的一侧。所有序号从 1 开始。二叉边的两列差值为替代拓扑得分减当前得分。正值表示替代更费步，零表示同分，负值表示替代更优。高阶边汇总所有不同的相邻分量互换。没有合法候选时 `gap_legal` 为 NA。
 
-`gap_raw` 取全部候选的最小差值，包含被旧树禁止的交换。负值且无法合法改善标为 `conflict`。受约束强制保留的代表标为 `protected=1`。这类边可以同分或冲突。局部优势不能解释为支持概率。精确性保证针对当前拓扑上的步数和合法 NNI 邻域，启发式搜索可能错过全局最优。
+`gap_raw` 取全部候选的最小差值，包含被旧树禁止的交换。负值且无法合法改善标为 `conflict`。受约束强制保留的代表标为 `protected=1`。这类边可以同分或冲突。局部优势不能解释为支持概率。当 `run.json` 中 `search.bound_reached` 为真时，当前步数已达到可证明的下界。穷尽整树合法拓扑的记录见 `search.neighborhoods.whole_tree_exhausted` 或 `search.branch_and_bound.whole_tree_exhausted`。其他情况下，启发式搜索可能错过全局最优。即使步数最优，也可能有多棵同分树。
 
 下批增样若只想延续有证据和必须保留的划分，可将 `collapsed.nwk` 传给 `-g` 并使用默认模式。若要求连主树上的同分二分也保持不变，请传入 `primary.nwk`。旧树为二叉时两种模式的投影条件相同。
 

@@ -32,6 +32,6 @@ public:
              SprStats& stats) const;
     Tree assemble(const Tree& local_candidate, Edge best) const;
     std::size_t patterns() const;
-    Score bound() const; // optimum if every column could choose its own topology
+    Score bound() const; // site and disjoint incompatibility lower bound
 };
 } // namespace ml

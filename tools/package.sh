@@ -18,8 +18,13 @@ cleanup() {
 }
 trap cleanup EXIT
 export TMPDIR="$working"
-src=MY-Lineage-0.2.0-source
-bin=MY-Lineage-0.2.0-linux-x86_64
+version=$(sed -nE 's/^project\(MY-Lineage VERSION ([0-9]+\.[0-9]+\.[0-9]+) LANGUAGES CXX\)$/\1/p' CMakeLists.txt)
+if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    printf 'Expected one MY-Lineage project version in CMakeLists.txt\n' >&2
+    exit 1
+fi
+src=MY-Lineage-$version-source
+bin=MY-Lineage-$version-linux-x86_64
 mkdir -p "$working/$src/MY-Lineage-handoff/vendor" "$working/$bin/share/my-lineage"
 cp -R CMakeLists.txt README.md docs include licenses src tests third_party tools "$working/$src/"
 cp -R MY-Lineage-handoff/tests "$working/$src/MY-Lineage-handoff/"
@@ -28,6 +33,13 @@ cp -R "$stage/bin" "$working/$bin/"
 cp -R "$stage/share/my-lineage/"{README.md,docs} "$working/$bin/"
 cp -R "$stage/share/my-lineage/"{licenses,examples} "$working/$bin/share/my-lineage/"
 "$build/package_check" "$working/$src" "$working/$bin"
+# Check the actual staged command, including a successful dynamic load.
+# The standalone checker stays passive when auditing extracted archives.
+if ! banner=$(NO_COLOR=1 "$working/$bin/bin/🧬MY-Lineage" --version) ||
+   [[ ! "$banner" =~ ^"🧬MY-Lineage $version (Delphy MP "[0-9a-f]{40}")"$ ]]; then
+    printf 'Staged command failed --version or does not match 🧬MY-Lineage %s\n' "$version" >&2
+    exit 1
+fi
 # Keep partial archives private and publish only a verified pair. The last
 # rename stays on the destination filesystem even for an external directory.
 shipping=$(mktemp -d -- "$(dirname -- "$dest")/.my-lineage-dist-XXXXXXXX")

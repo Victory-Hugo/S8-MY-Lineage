@@ -1,3 +1,4 @@
+#include "../src/tbr.hpp"
 #include "oracle.hpp"
 using namespace oracle;
 namespace {
@@ -46,14 +47,30 @@ void fixtures(const fs::path& dir) {
 }
 void random_checks() {
     std::array<int,4> kinds{};
-    int directed=0,legal_count=0,total=0,accepted=0;
+    int directed=0,legal_count=0,total=0,accepted=0,batch=0;
     for (int seed=0;seed<240;++seed) try {
         Random test(seed);
         const auto& t=test.start;
         Constraint b(test.old,test.data,test.exact);
         const auto original=sankoff(t,test.matrix);
+        std::vector<Edge> cuts;
+        if (t.binary()) {
+            for (int p=t.n;p<t.size();++p) for (int x:t.adj[p]) cuts.emplace_back(x,p);
+        }
+        auto costs=detail::batch_deltas(t,test.data,cuts,1,original);
+        require(costs.size()==cuts.size(),"batch row count");
+        int row=0;
         for (int p=t.n;p<t.size();++p) for (int x:t.adj[p]) {
             auto r=regrafts(t,test.data,b,x,p,1,nullptr,true);
+            if (!cuts.empty()) {
+                auto& values=costs.at(row++);
+                require(values.size()==r.choices.size(),"batch destination count");
+                for (std::size_t i=0;i<values.size();++i) {
+                    require(values[i].first==r.choices[i].edge &&
+                            original+values[i].second==r.choices[i].value,"batch placement delta");
+                    ++batch;
+                }
+            }
             ++directed;
             auto tips=side(t,x,p);
             int old=0,all=0;
@@ -110,11 +127,97 @@ void random_checks() {
     } catch (const std::exception& e) { throw std::runtime_error("seed="+std::to_string(91823+seed)+" "+e.what()); }
     std::cout<<"PASS SPR seeds=240 directed="<<directed<<" new="<<kinds[0]<<" single_old="<<kinds[1]
              <<" multiple_old="<<kinds[2]<<" mixed="<<kinds[3]<<" destinations="<<total<<" legal="
-             <<legal_count<<" accepted="<<accepted<<'\n';
+             <<legal_count<<" batched="<<batch<<" accepted="<<accepted<<'\n';
+}
+// Independent bisection: suppress by editing adjacency directly, enumerate
+// both connected components, then reconnect with freshly allocated nodes.
+void bisections() {
+    int cuts=0,all=0,valid=0,poly=0,escapes=0,bridges=0;
+    for (int seed=0;seed<180;++seed) {
+        Random a(seed);
+        if (a.start.n<6) continue;
+        if (seed==7) {
+            std::mt19937 rng(123);
+            for (auto& row:a.matrix) for (int i=0;i<420;++i) row+="AAGN"[rng()%4];
+            a.data=encode(a.matrix);
+        }
+        const auto& t=a.start;
+        const auto cost=sankoff(t,a.matrix);
+        Constraint b(a.old,a.data,a.exact);
+        for (auto [u,v]:edges(t)) {
+            if (t.adj[u].size()!=3 || t.adj[v].size()!=3) continue;
+            ++cuts;
+            if (!t.binary()) ++poly;
+            Tree forest=t;
+            auto drop=[&](int x,int other) {
+                std::erase(forest.adj[x],other);
+                int l=forest.adj[x][0],r=forest.adj[x][1];
+                forest.adj[x].clear();
+                std::replace(forest.adj[l].begin(),forest.adj[l].end(),x,r);
+                std::replace(forest.adj[r].begin(),forest.adj[r].end(),x,l);
+                return l;
+            };
+            auto stems=[&](int root) {
+                std::vector<Edge> result;
+                auto visit=[&](auto&& self,int x,int p)->void {
+                    for (int y:forest.adj[x]) if (y!=p) {
+                        result.push_back(ordered(x,y));
+                        self(self,y,x);
+                    }
+                };
+                visit(visit,root,-1);
+                return result;
+            };
+            auto left=stems(drop(u,v)),right=stems(drop(v,u));
+            std::map<std::pair<Edge,Edge>,std::pair<Score,Splits>> expected;
+            for (auto e:left) for (auto f:right) {
+                ++all;
+                Tree trial=forest;
+                auto restore=[&](Edge edge,int joint) {
+                    auto [x,y]=edge;
+                    std::replace(trial.adj[x].begin(),trial.adj[x].end(),y,joint);
+                    std::replace(trial.adj[y].begin(),trial.adj[y].end(),x,joint);
+                    trial.adj[joint]={x,y};
+                };
+                restore(e,u); restore(f,v);
+                trial.adj[u].push_back(v); trial.adj[v].push_back(u);
+                if (!legal(trial,b)) continue;
+                ++valid;
+                expected[{e,f}]={sankoff(trial,a.matrix),splits(trial)};
+            }
+            auto moves=detail::bisect(t,a.data,&b,{u,v},cost);
+            require(moves.scores.size()==expected.size(),"TBR legal count");
+            for (std::size_t i=0;i<moves.stems[0].size();++i)
+                for (std::size_t j=0;j<moves.stems[1].size();++j) {
+                    auto got=expected.find({moves.stems[0][i],moves.stems[1][j]});
+                    require(got!=expected.end() && got->second.first==moves.at(i,j),"TBR legal score");
+                    auto trial=detail::reconnect_sides(t,moves,i,j);
+                    require(splits(trial)==got->second.second,"TBR topology differs");
+                    expected.erase(got);
+                }
+            require(expected.empty(),"TBR omitted legal reconnection");
+        }
+        auto before=t;
+        PlateauStats plateau;
+        TbrStats tbr;
+        auto escape=detail::plateau_search(t,a.data,b,cost,lower_bound(a.data),seed,false,plateau,nullptr);
+        auto bridge=detail::tbr_search(t,a.data,&b,cost,lower_bound(a.data),true,tbr);
+        for (const auto* result:{&escape,&bridge}) if (*result) {
+            const auto& r=**result;
+            require(r.value<cost && legal(r.tree,b) && sankoff(r.tree,a.matrix)==r.value,
+                    "non-improving or illegal local search result");
+        }
+        escapes+=escape.has_value();
+        bridges+=bridge.has_value();
+        require(t==before,"private search changed initial tree");
+    }
+    require(poly && bridges && escapes && all>valid && valid>100,"insufficient bisection coverage");
+    std::cout<<"PASS TBR cuts="<<cuts<<" nonbinary="<<poly<<" pairs="<<all<<" legal="<<valid
+             <<" improvements="<<bridges<<" plateau improvements="<<escapes<<'\n';
 }
 } // namespace
 int main(int argc,char** argv) try {
     require(argc==3,"expected fixtures and scratch path");
-    fixtures(fs::path(argv[1])/"spr"); random_checks();
+    fixtures(fs::path(argv[1])/"spr"); random_checks(); bisections();
     return 0;
 } catch (const std::exception& e) {std::cerr<<"FAIL "<<e.what()<<'\n'; return 1;}

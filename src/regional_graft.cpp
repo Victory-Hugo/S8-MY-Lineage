@@ -1,4 +1,5 @@
 #include "mylineage/regional_graft.hpp"
+#include "regions.hpp"
 #include "mylineage/search.hpp"
 
 #include <numeric>
@@ -185,6 +186,7 @@ struct RegionalGraft::Impl {
     std::vector<int> slots;
     Tree original;
     Edge original_edge;
+    std::pair<Edge,Score> original_best;
     std::vector<std::pair<Score,Data>> batches;
     Score offset{},floor{};
     std::size_t patterns{};
@@ -219,6 +221,9 @@ struct RegionalGraft::Impl {
                              [&](const auto& e){return e.first==original_edge;});
         require(it!=prior.end(),"missing original regional edge");
         offset=before-it->second;
+        original_best=*std::min_element(prior.begin(),prior.end(),
+            [](const auto& a,const auto& b){return a.second<b.second;});
+        original_best.second+=offset;
         // The tip states alone need k-1 substitutions. Add the score
         // of the exterior star and one obligatory extra change iff no
         // known local base is an exterior minimizer. The offset restores
@@ -230,7 +235,13 @@ struct RegionalGraft::Impl {
             floor+=std::popcount(observed)-1+!(observed&ext[j]);
             if (ext[j]!=15) floor+=std::popcount(unsigned(ext[j]))-1;
         }
-        require(floor<=before,"regional lower bound exceeds observed score");
+        // Matched columns intersect the exterior minimizers, so the
+        // extra step proven locally is not in the exterior offset.
+        if (floor<before) {
+            auto costs=detail::column_steps(original,local,threads,std::nullopt);
+            floor+=Score(detail::conflicts(local,costs,&ext).extra());
+        }
+        require(floor<=original_best.second,"regional lower bound exceeds observed score");
     }
 
     void extract(const std::vector<int>& ids) {
@@ -385,6 +396,11 @@ std::vector<std::pair<Edge,Score>> RegionalGraft::scores(const Tree& t) const {
     return impl->scores(t);
 }
 Score RegionalGraft::evaluate(const Tree& t,Edge& best) const {
+    if (&t==&impl->original) {
+        require(impl->full.version==impl->version,"stale regional scoring cache");
+        best=impl->original_best.first;
+        return impl->original_best.second;
+    }
     auto values=impl->scores(t);
     auto it=std::min_element(values.begin(),values.end(),
                              [](const auto& a,const auto& b){return a.second<b.second;});

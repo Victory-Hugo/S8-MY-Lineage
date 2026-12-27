@@ -191,6 +191,19 @@ Run run(const string& tag,const fs::path& input,const Alignment& data,const stri
     require(meta.at("status")=="ok" && search.at("mode")==mode && out.score<=base &&
             (mode!="fast" || base==out.score),"search metadata");
     require(meta.at("workers_peak")<=threads,"thread budget exceeded");
+    auto bound=search.at("lower_bound").get<Score>();
+    require(bound==meta.at("data").at("site_lower_bound").get<Score>()+
+                search.at("incompatible_pairs").get<Score>()+search.at("disjoint_paths").get<Score>() &&
+            bound<=out.score && search.at("bound_reached")==(out.score==bound),"inconsistent score bound");
+    auto branch=search.at("branch_and_bound");
+    auto starts=search.at("stepwise_addition");
+    if (starts.at("gain").get<Score>()>0 && out.score>bound)
+        require(search.at("stop_reason")=="heuristic_limit","stale stop reason after late improvement");
+    if (mode=="fast") require(search.at("regional_stop_reason").is_null(),"fast reported regional search");
+    require(branch.at("complete_windows")<=branch.at("windows") &&
+            starts.at("seeds").size()==starts.at("scores").size() && starts.at("seeds").size()<=64 &&
+            (mode=="thorough" || (branch.at("windows")==0 && starts.at("scores").empty())),
+            "inconsistent deep-search counters");
     auto primary=check_pair(out.dir/"primary.nwk",out.dir/"collapsed.nwk",data,rule);
     require(primary.score==out.score && primary.negative==0 &&
             meta.at("nni").at("legal_negative_final")==0,"primary MP or remaining legal NNI");
@@ -208,7 +221,11 @@ Run run(const string& tag,const fs::path& input,const Alignment& data,const stri
     out.alternatives=rows(out.dir/"alternatives.tsv",{"id","source","score","delta","negative","primary",
                           "collapsed","lost","added","common","changed_samples"});
     require(search.at("regions")==out.regions.size(),"region count differs");
+    int region_id=0;
     for(auto& row:out.regions) {
+        const auto& item=search.at("history").at(region_id++);
+        for (auto name:{"paired_branches","shared_carriers","group_gain","group_trials"})
+            require(item.at(name)==std::stoll(row.at(name)),"mismatched regional signal");
         int k=std::stoi(row.at("n"));
         require(k>=4 && k<=int(data.names.size()),"invalid region size");
         auto before=std::stoll(row.at("before")),after=std::stoll(row.at("after"));
@@ -425,6 +442,58 @@ void threaded() {
     std::cout<<"PASS T18 repeated seed, 1/4/8/24 threads\n";
 }
 
+void certificates() {
+    // All four combinations are observed. Even if each column alone is
+    // compatible with a tree, they cannot both cost a single change.
+    auto pair=root/"lower-bound.fa";
+    string text;
+    for (int i=0;i<32;++i) text+=">x"+to_string(i)+"\n"+string(1,"AG"[i%2])+"AG"[i/2%2]+"\n";
+    save(pair,text);
+    auto result=run("lower-bound",pair,read_alignment(pair.c_str()),"adaptive");
+    auto bound=Json::parse(read(result.dir/"run.json")).at("search");
+    require(result.score==3 && bound.at("incompatible_pairs")==1 && bound.at("bound_reached")==true &&
+            bound.at("stop_reason")=="conflict_lower_bound","missed certified conflict optimum");
+
+    auto path=root/"deep.fa";
+    std::mt19937 random(95001);
+    text.clear();
+    for (int i=0;i<16;++i) {
+        text+=">"+string(1,'A'+i)+"\n";
+        for (int j=0;j<26;++j) text+="GAACNT"[random()%6];
+        text+="\n";
+    }
+    save(path,text);
+    auto d=read_alignment(path.c_str());
+    auto serial=run("deep-serial",path,d,"thorough",1);
+    auto parallel=run("deep-parallel",path,d,"thorough",6);
+    auto minimal=run("deep-minimal",path,d,"thorough",4,false);
+    same(serial,parallel,true);
+    same(serial,minimal);
+    auto a=Json::parse(read(serial.dir/"run.json")).at("search");
+    auto b=Json::parse(read(parallel.dir/"run.json")).at("search");
+    auto schedule=a.at("stepwise_addition");
+    require(a==b && !schedule.at("scores").empty() && a.at("branch_and_bound").at("windows")>0 &&
+            a.at("tbr").at("cuts")>0 && a.at("plateau").at("sweeps")>0,"missing or nondeterministic deep search");
+    for (auto& score:schedule.at("scores")) require(score>=serial.score,"better stepwise proposal ignored");
+    // A regional plateau does not describe a later stepwise improvement.
+    std::mt19937 noise(6*278);
+    int n=14+noise()%8;
+    std::vector<string> calls(n);
+    for (int j=0;j<3*n/2;++j) for (auto& row:calls) {
+        (void)noise(); // fixed draw for the missingness channel (zero here)
+        row+=j%13?"AC"[noise()%2]:"AGTC"[noise()%4];
+    }
+    text.clear();
+    for (int i=0;i<n;++i) text+=">"+string(1,'A'+i)+"\n"+calls[i]+"\n";
+    auto late=root/"late.fa";
+    save(late,text);
+    auto improved=run("late",late,read_alignment(late.c_str()),"thorough");
+    auto last=Json::parse(read(improved.dir/"run.json")).at("search");
+    require(last.at("regional_stop_reason")=="no_gain" && last.at("stop_reason")=="heuristic_limit" &&
+            last.at("stepwise_addition").at("gain")>0,"late improvement hidden by regional stop");
+    std::cout<<"PASS conflict certificate and deep search, 1/4/6 workers and diagnostics on/off\n";
+}
+
 void publication(const fs::path& tiny) {
     auto constant=tiny/"constant.fa";
     auto flat=read_alignment(constant.c_str());
@@ -461,6 +530,7 @@ int main(int argc,char** argv) try {
     sensitivity(data);
     constrained(data);
     threaded();
+    certificates();
     publication(fs::absolute(argv[2])/"tiny");
     std::cout<<"PASS "<<invocations<<" process-level adaptive checks\n";
     fs::remove_all(root);

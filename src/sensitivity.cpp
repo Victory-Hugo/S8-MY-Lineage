@@ -41,7 +41,7 @@ void report(Refinement& r,Diagnostic row) {
 void clusters(Refinement& r,const Tree& t,const Data& d,const Scan& scan,int threads) {
     if (scan.edges.empty() || constant_offset(d)==scan.total) return;
     Canonical c(t,d);
-    auto s=characterize(t,d,c.anchor,threads,true,scan.total);
+    auto s=characterize(t,d,c.anchor,threads,scan.total,{.events=true});
     if (s.truncated) r.dropped+=scan.total-constant_offset(d)-Score(s.events.size());
     std::vector<std::vector<std::int64_t>> pos(t.size());
     for (auto [v,i]:s.events) if (!t.leaf(v) && v!=c.root) pos[v].push_back(d.sites[i].pos);

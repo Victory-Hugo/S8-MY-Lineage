@@ -22,7 +22,11 @@ licenses/REVISION
 licenses/cppcoro.txt
 licenses/htslib.txt
 licenses/nlohmann-json.txt
+src/addition.cpp
+src/bounded.cpp
+src/carriers.cpp
 src/collapse.cpp
+src/conflicts.cpp
 src/constraint.cpp
 src/delphy.cpp
 src/delphy_internal.hpp
@@ -31,6 +35,8 @@ src/diagnostics.hpp
 src/extend.cpp
 src/input.cpp
 src/main.cpp
+src/neighborhood.cpp
+src/neighborhood.hpp
 src/nni.cpp
 src/output.cpp
 src/panel.cpp
@@ -41,6 +47,8 @@ src/regions.hpp
 src/score.cpp
 src/sensitivity.cpp
 src/spr.cpp
+src/tbr.cpp
+src/tbr.hpp
 src/tree.cpp
 src/ui.cpp
 src/ui.hpp
@@ -50,6 +58,7 @@ tests/audit_vcf.cmake
 tests/cli_test.cpp
 tests/delphy_test.cpp
 tests/input_test.cpp
+tests/neighborhood_test.cpp
 tests/nni_test.cpp
 tests/oracle.hpp
 tests/output_oracle.cpp
@@ -57,6 +66,7 @@ tests/package_test.cpp
 tests/pipeline_test.cpp
 tests/queue_trace.cpp
 tests/regional_graft_test.cpp
+tests/search_benchmark.cpp
 tests/selection_test.cpp
 tests/spr_test.cpp
 tests/ui_test.cpp

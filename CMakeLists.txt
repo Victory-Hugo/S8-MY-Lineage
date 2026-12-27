@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MY-Lineage VERSION 0.2.0 LANGUAGES CXX)
+project(MY-Lineage VERSION 0.2.1 LANGUAGES CXX)
 set(MY_PROGRAM_NAME "🧬${PROJECT_NAME}")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -51,8 +51,10 @@ set(DELPHY_DIR "${PROJECT_SOURCE_DIR}/third_party/delphy-mp")
 
 add_library(my_lineage_core STATIC
   src/tree.cpp src/constraint.cpp src/score.cpp src/input.cpp src/nni.cpp
-  src/regional_graft.cpp src/refinement.cpp src/panel.cpp src/regions.cpp src/sensitivity.cpp src/diagnostics.cpp
-  src/collapse.cpp src/delphy.cpp src/extend.cpp src/spr.cpp src/output.cpp src/ui.cpp)
+  src/regional_graft.cpp src/refinement.cpp src/conflicts.cpp src/carriers.cpp
+  src/neighborhood.cpp src/bounded.cpp src/panel.cpp src/regions.cpp
+  src/sensitivity.cpp src/diagnostics.cpp src/collapse.cpp src/delphy.cpp
+  src/extend.cpp src/spr.cpp src/tbr.cpp src/addition.cpp src/output.cpp src/ui.cpp)
 target_include_directories(my_lineage_core PUBLIC include)
 target_include_directories(my_lineage_core SYSTEM
   PUBLIC "${CMAKE_BINARY_DIR}/hts-include"
@@ -62,7 +64,7 @@ target_link_libraries(my_lineage_core PUBLIC ${HTS_LIB} ZLIB::ZLIB OpenSSL::Cryp
 target_compile_options(my_lineage_core PRIVATE -Wall -Wextra -Wpedantic)
 target_compile_definitions(my_lineage_core PUBLIC MY_VERSION="${PROJECT_VERSION}" MY_PROGRAM_NAME="${MY_PROGRAM_NAME}")
 if(MY_POPCNT)
-  set_source_files_properties(src/score.cpp src/regional_graft.cpp PROPERTIES COMPILE_OPTIONS "-mpopcnt")
+  set_source_files_properties(src/score.cpp src/regional_graft.cpp src/bounded.cpp PROPERTIES COMPILE_OPTIONS "-mpopcnt")
 endif()
 
 add_executable(my-lineage src/main.cpp)
@@ -93,14 +95,18 @@ if(BUILD_TESTING)
     --backbone "${FIXTURES}/tiny/quartet.nwk" --primary "${FIXTURES}/tiny/chain.nwk"
     --collapsed "${FIXTURES}/tiny/keep-one.nwk" --mode exact)
 
-  foreach(name input_test nni_test delphy_test spr_test pipeline_test regional_graft_test selection_test)
+  foreach(name input_test nni_test delphy_test spr_test pipeline_test regional_graft_test selection_test neighborhood_test)
     add_executable(${name} tests/${name}.cpp)
     target_link_libraries(${name} PRIVATE my_lineage_core)
     add_test(NAME ${name} COMMAND ${name} "${FIXTURES}" "${CMAKE_CURRENT_BINARY_DIR}/test-${name}")
   endforeach()
 
+  add_executable(search_benchmark EXCLUDE_FROM_ALL tests/search_benchmark.cpp)
+  target_link_libraries(search_benchmark PRIVATE my_lineage_core)
+
   # These programs run independently of my_lineage_core.
   add_executable(cli_test tests/cli_test.cpp)
+  target_compile_definitions(cli_test PRIVATE EXPECTED_VERSION="${PROJECT_VERSION}")
   add_executable(output_oracle tests/output_oracle.cpp)
   add_executable(audit_test tests/audit_test.cpp)
   add_executable(adaptive_oracle tests/adaptive_oracle.cpp)
@@ -115,11 +121,19 @@ if(BUILD_TESTING)
   add_executable(contract tools/contract.cpp)
   add_executable(benchmark tools/benchmark.cpp)
   add_executable(package_check tools/package_check.cpp)
-  target_compile_definitions(package_check PRIVATE MY_PROGRAM_NAME="${MY_PROGRAM_NAME}")
+  target_compile_definitions(package_check PRIVATE MY_PROGRAM_NAME="${MY_PROGRAM_NAME}" MY_VERSION="${PROJECT_VERSION}")
   target_link_libraries(package_check PRIVATE OpenSSL::Crypto)
+  # A real executable fixture with a predictable --version and no local
+  # paths in debug or sanitizer metadata. The checker and tests stay instrumented.
+  add_executable(package_probe tests/package_test.cpp)
+  target_compile_definitions(package_probe PRIVATE PACKAGE_PROBE MY_PROGRAM_NAME="${MY_PROGRAM_NAME}" MY_VERSION="${PROJECT_VERSION}")
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(package_probe PRIVATE -g0 -fno-sanitize=all)
+    target_link_options(package_probe PRIVATE -fno-sanitize=all)
+  endif()
   add_executable(package_test tests/package_test.cpp)
   add_test(NAME package_test COMMAND package_test $<TARGET_FILE:package_check>
-    "${PROJECT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")
+    "${PROJECT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}" $<TARGET_FILE:package_probe>)
   add_executable(ui_test tests/ui_test.cpp)
   target_include_directories(ui_test PRIVATE src)
   target_link_libraries(ui_test PRIVATE my_lineage_core util)

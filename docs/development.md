@@ -1,6 +1,6 @@
 # 🧬MY-Lineage 开发与复核
 
-本页说明 v0.2.0 的实现、保证与命令。命令均从源码根目录启动。正式程序只读本次输入及指定的旧树，并复核自身输出。交接包的真值仅供独立验收程序使用。
+本页说明 v0.2.1 的实现、保证与命令。命令均从源码根目录启动。正式程序只读本次输入及指定的旧树，并复核自身输出。交接包的真值仅供独立验收程序使用。
 
 ## 一次运行的边界
 
@@ -38,7 +38,11 @@ FASTA 和 VCF 的共同表示见 [输入与稀疏编码](input.md)。原始样�
 
 `src/nni.cpp` 把含全局锚叶的一侧记为 AB，另一侧为 CD。按每个分量最小 ID 排序。两列替代对应 AC|BD、AD|BC。每列先算三个配对的代价，所有列累加后才取最小差值。四个分量全含旧叶且当前中心投影为必需划分时，两种替代均被禁止。存在纯新分量时不会改变旧拓扑。原始分数始终计算。高阶边两侧各选一个非中心分量交换，互补交换只有在两侧各两分量时才会产生相同划分。高阶路径的单独两列写 NA。
 
-高阶边有新叶时对每个候选核验整个投影。严格模式下若叶集全部来自旧树，旧投影即整树，每种交换都将改变必需的中心划分。此时可直接判为禁止，无需逐候选复制全树。候选依旧全部枚举并计分，保留原始差值、冲突和保护信息。
+高阶边也只改变中心划分。预先统计两端各有几个分量含旧叶，再按交换的两个分量增减计数。若任一侧至多一个分量含旧叶，该划分平凡或另有代表。结合当前必需划分的代表数，逐个交换可在常数时间内判定是否合法。严格模式且全为旧叶时，所有非平凡交换都被禁止。候选依旧全部计入，保留原始差值、冲突和保护信息。
+
+高阶边的候选总数超过 262,144 时，按批评分，每批至多保存 262,144 个代表。同一侧的叶分量只有在完整变异向量、缺失区间和新旧身份都相同时才共用分数与合法性。内部子树各自单独计算。两个分组的大小相乘得到该代表的交换数，首次出现的规范序号用于处理平局。总数、合法数、负差值数和原始序号均按 64 位整数保存，并逐边核对计数是否等于两端非中心分量数的乘积。所有样本 ID 仍分别保留在树中。
+
+只需要分数或差值时，二等位列可以映射到两种状态。若有效列全部为二等位，直接用两套位掩码。如果其中至少 256 列且超过半数为二等位，则分两批处理。需要恢复具体祖先碱基时仍使用四状态。对于二叉 NNI，某状态在至少三个分量中可取时三种配对同分。其余情况只需比较哪种配对的两对集合各自有交集。高阶 NNI 按交换双方的集合缓存当列差值。线程间另有 128 MiB 差值向量预算，至少保留一个完整向量。
 
 每一轮取所有合法候选中差值最负者，再按规范边序和候选序打平。一次提交一个严格降分移动。下轮用新版本重算全树和所有方向，核对实际总分。最终整轮没有合法负值才停止。代码还在读回主树后另做一次独立于原缓存的复扫。 `nni.legal_negative_final` 和 `blocked_negative_final` 数的是替代方案，`positive/tie/conflict/untested` 数的是边。`nni.moves` 中的边号按该次提交前的树解释。
 
@@ -61,6 +65,10 @@ FASTA 和 VCF 的共同表示见 [输入与稀疏编码](input.md)。原始样�
 | 模块 | 责任和校验 |
 |---|---|
 | `src/regions.cpp` | 双向计数、弱边连续长度、重复变化共同定位、跨轮同档去重、重新定位边界、种子派生。保留重子树的缺失计数直方图，轻子树按需重放。 |
+| `src/carriers.cpp` | 以稀疏携带者列表找完全相同或仅多一个样本的集合。核对实际成员，组合移动时保持两侧各自的诱导拓扑。 |
+| `src/conflicts.cpp` | 由观测到的四种组合和相互独立的变异路径证明额外步数。分组间不重复使用位点。 |
+| `src/neighborhood.cpp`、`src/bounded.cpp` | 用外围最优集合给局部分量重新接线。小窗口列举全部二叉形状，较大窗口按逐叶插入做分支定界。 |
+| `src/spr.cpp`、`src/tbr.cpp`、`src/addition.cpp` | 在独立副本上探索平分和多一步的移动，检查两侧同时移动的接回组合，按不同加样顺序逐个精确接入。 |
 | `src/panel.cpp` | 从原始稀疏观测提取变量列，映射缺失区间和改变了共识的列，保留输入列号与坐标。 |
 | `src/regional_graft.cpp` | 缓存外围状态，精确合并相同列，校准原位接回，批量评估接回边及局部双向剪枝。 |
 | `src/refinement.cpp` | 调度独立起点、筛列对照与精确剪枝，固定归并次序，复核提交后的原始分数，重建 NNI 证据。 |
@@ -68,7 +76,7 @@ FASTA 和 VCF 的共同表示见 [输入与稀疏编码](input.md)。原始样�
 
 `search.history` 保存每个区域的成员键、目标信号、候选来源、种子、原始分数、划分重合数、剪枝数及停止原因。正式树的等分候选只用作搜索探索或诊断。备选树允许仍有合法负差值，使用独立的折叠入口，正式折叠入口始终拒绝未收敛证据。
 
-`performance.nni_s` 只计第一次全局 NNI，`refinement_s` 包括区域搜索、之后的整树复扫及所需的诊断信号生成，备选树输出与回读分别计入 `write_s`、`verify_s`。并行起点不嵌套位点线程池。每批至多五个起点，对局部列数超过 100,000 或缺失调用超过 2,000,000 的区域降到两个。批次并发度受 `-t` 限制。用户线程数改变时不会改变起点的生成或复核次序。
+`performance.nni_s` 只计第一次全局 NNI，`refinement_s` 包括区域搜索、之后的整树复扫及所需的诊断信号生成，备选树输出与回读分别计入 `write_s`、`verify_s`。并行起点不嵌套位点线程池。区域重建每批至多五个起点，对局部列数超过 100,000 或缺失调用超过 2,000,000 的区域降到两个。小树逐叶插入的独立任务至多六个并发。批次并发度受 `-t` 限制。用户线程数改变时不会改变起点的生成或复核次序。
 
 ## 折叠和输出
 
@@ -114,6 +122,13 @@ build/output_oracle "$PWD/stage/bin/🧬MY-Lineage" "$PWD/tmp/oracle"
 | T17、T18 | 约束多叉、精确投影、1/4/8/24 线程下所有拓扑和旁表逐字节一致 |
 | T20、T21 | 备选树原始步数、投影、折叠、逐列差异、诊断开关一致性，模拟短写、中断及目标目录冲突 |
 
+### 新搜索内核的数值验证
+
+- `neighborhood_test` 用另一种逐叶插入方法列举 4 至 8 叶树，验证局部穷举、合法约束和分支定界。将允许多种状态的端点展开为四叶星形树，再用标量 Sankoff 核对最优分差。达到预算而未遍历完的窗口不得报告穷尽。
+- `spr_test` 独立删边、收缩、接回，用标量 Sankoff 重算，比较双向 SPR 批量分差与 TBR 的全部合法组合。
+- `selection_test` 在 8,192 叶树上放置多个竞争信号，检查次级区域是否入选、反向提名是否一致，以及已知划分能否恢复。另用小树直接遍历全部弱边路径，逐区核对最长连续长度。
+- `adaptive_oracle` 通过正式命令检查冲突下界、全量 MP、多线程稳定性、备选和诊断。`nni_test` 同时验证并行位块、混合等位状态和候选树批量换枝。它还强制每批只有三个高阶交换代表，与逐项枚举比较，并检查万叶两相邻多叉的 2,500 万个交换计数。
+
 ### 用原始 VCF 复算无约束结果
 
 `audit_vcf` 是独立的开发验收器，链接 zlib，按原始列流式计算，逐树核对分数、所有 NNI 差值和折叠划分。它只接收单一 contig、所有记录通过筛选、仅含 GT 的 SNP VCF 和未加旧树约束的运行目录。遇到不支持的记录会明确失败。每列把不同等位编号当作不同状态，单位代价下这与按碱基名称评分等价。记录多等位、缺失、杂合及同型剂量。对多个目录的对照仅需读一次输入。
@@ -123,6 +138,30 @@ build/audit_vcf cohort.vcf.gz runs/fast runs/local
 ```
 
 ## 开发专用性能对照
+
+`search_benchmark` 需单独编译，仅供测试。以下命令生成三组合成比对和一份单倍体 VCF。`quality` 生成小型含噪矩阵，从同一初始结果执行两种局部搜索，用独立 Sankoff 复核三棵树并检查最终合法 NNI。固定编译工具链以复现随机排列。
+
+```bash
+cmake --build build --target search_benchmark --parallel 4
+work=$(mktemp -d)
+for panel in sparse conflict hotspots; do
+    build/search_benchmark "$panel" | gzip -1n > "$work/$panel.fa.gz"
+    for mode in fast adaptive thorough; do
+        /usr/bin/time -v stage/bin/🧬MY-Lineage -q -t 12 --seed 20261226 \
+            --search "$mode" -i "$work/$panel.fa.gz" -o "$work/$panel-$mode"
+    done
+done
+build/search_benchmark haploid | gzip -1n > "$work/haploid.vcf.gz"
+build/search_benchmark read "$work/haploid.vcf.gz"
+build/search_benchmark poly
+build/search_benchmark stars-fa 10000 > "$work/stars.fa"
+build/search_benchmark stars-nwk 10000 > "$work/stars.nwk"
+/usr/bin/time -v stage/bin/🧬MY-Lineage -q -t 8 --search adaptive --backbone-mode exact \
+    -i "$work/stars.fa" -g "$work/stars.nwk" -o "$work/stars"
+build/search_benchmark quality 1 900 > "$work/scores.txt"
+```
+
+`sparse` 含 4,377 叶、44,554 列。`conflict` 与 `hotspots` 各有 4,608 叶、27,648 列，后者加入四个内部变化复杂的局部区域。用 `hotspots 4320 722`、`hotspots 5375 713` 改变样本数和模拟种子。`poly` 对 480 叶的混合高阶旧树进行一次完整 NNI 检查。两条 `stars` 命令按相同叶数生成含相邻多叉节点的旧树和单列比对，叶数须为 8 的倍数。理论候选数为 N²/4，严格模式下全部受阻，其中 N²/64 个能降低分数。`read` 只测试输入和稀疏编码。
 
 历史候选队列对照固定使用 `--search fast`。只在具备相同授权输入时运行真实基准。用 `DATA` 指向含 `input.fa` 与 `raxml.raxml.bestTree` 的原 5,000 人输入目录。基准会核对两个文件的已知 SHA-256。源码包含未改的对照 ZIP，另有 `tools/reference-queue.patch` 用于在构建目录中生成仅撤回候选队列优化的同版本对照。启用此对照需要 `patch`。
 
@@ -163,8 +202,8 @@ bash tools/package.sh build-release stage-release dist
 (cd dist && sha256sum -c SHA256SUMS)
 check=$(mktemp -d "$TMPDIR/unpack-XXXXXXXX")
 for archive in dist/*.tar.gz; do tar -xzf "$archive" -C "$check"; done
-src="$check/MY-Lineage-0.2.0-source"
-bin="$check/MY-Lineage-0.2.0-linux-x86_64"
+src="$check/MY-Lineage-0.2.1-source"
+bin="$check/MY-Lineage-0.2.1-linux-x86_64"
 build-release/package_check "$src" "$bin"
 "$bin/bin/🧬MY-Lineage" --version
 bash "$src/MY-Lineage-handoff/tests/check.sh" "$bin/bin/🧬MY-Lineage" "$check/runs"
@@ -179,7 +218,7 @@ bash "$src/MY-Lineage-handoff/tests/check.sh" "$check/stage/bin/🧬MY-Lineage" 
 
 源码包的 `MY-Lineage-handoff/tests` 只含人工数据和原有独立验收器。样例自带的人工 ID、树及分数用来校验新增放置和旧投影。二进制包仅附两个小型输入和一棵旧树。项目本机的性能表与实际用户输入不参与打包。
 
-`tools/release-files.txt` 逐项列出本项目发布的源码、测试、工具、说明与许可。CMake 只安装清单内的文档和许可。检查器要求两个包的说明和许可逐字节一致，并检查唯一用户命令的 ELF 标识及执行权限。新增或删除发布文件时，请人工核对清单变更并在 `tools/package_check.cpp` 更新对应摘要。修改既有源码的内容不需要改清单。
+`tools/release-files.txt` 逐项列出本项目发布的源码、测试、工具、说明与许可。CMake 只安装清单内的文档和许可。检查器要求两个包的说明和许可逐字节一致，并核对源码版本、唯一用户命令的 ELF 标识、执行权限和内嵌版本。离线检查器不会运行解包后的程序。本地打包脚本还会执行待发布程序的 `--version`，核对退出状态、程序名、版本号和核心修订号格式。新增或删除发布文件时，请人工核对清单变更并在 `tools/package_check.cpp` 更新对应摘要。修改既有源码的内容不需要改清单。
 
 检查器还固定了 `third_party/` 下 1,610 份依赖文件的路径和内容。对照值为相对路径按字节排序后，每行按 `sha256sum` 格式记录摘要与路径，再对整个列表计算的 SHA-256。任一额外文件、空目录或缺失项都会导致打包失败。构建产物和本地数据请放在独立目录。
 

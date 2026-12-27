@@ -1,4 +1,5 @@
 #include "delphy_internal.hpp"
+#include "regions.hpp"
 
 #include <limits>
 #include <random>
@@ -60,7 +61,9 @@ Tree from_utree(const delphy::Utree& src) {
 } // namespace ml::delphy_bridge
 
 namespace ml {
-Search de_novo(const Data& data, std::uint32_t seed, int threads, Progress* progress) {
+namespace {
+Search build(const Data& data, std::uint32_t seed, int threads, Progress* progress,
+             const std::string* reference,bool& repeated) {
     auto start = Clock::now();
     if (progress) progress->begin(Phase::guide,data.n());
     auto inserted=[progress](int completed,int) {
@@ -72,6 +75,15 @@ Search de_novo(const Data& data, std::uint32_t seed, int threads, Progress* prog
     auto& tips = input.tip_descs;
     auto guide = delphy::build_guide_tree(std::move(input.ref_sequence), tips, rng, inserted);
     out.tree = delphy_bridge::from_utree(guide);
+    // Regional probes may end on an already evaluated unrooted topology.
+    // This shortcut is never used by the baseline de novo pipeline.
+    if (reference && newick(out.tree,data)==*reference) {
+        repeated=true;
+        return out;
+    }
+    // On strongly resolved large panels the guide is only a private
+    // proposal. The caller runs exact NNI and selected all-edge SPR.
+    if (reference && data.n()>=detail::large_guide) return out;
     out.initial = out.pre_spr = score(out.tree, data, threads);
     out.initial_s = elapsed(start);
     if (progress) progress->finish(Phase::guide,data.n());
@@ -85,6 +97,13 @@ Search de_novo(const Data& data, std::uint32_t seed, int threads, Progress* prog
         auto proposal = delphy::build_refined_tree(guide, tips, rng, inserted);
         Tree candidate = delphy_bridge::from_utree(proposal);
         auto steps = score(candidate, data, threads);
+        // A repeat that would discard a better guide must still take
+        // the normal rollback and SPR path.
+        if (reference && steps<=out.pre_spr && newick(candidate,data)==*reference) {
+            repeated=true;
+            out.tree=std::move(candidate);
+            return out;
+        }
         ++attempted;
         if (steps >= out.pre_spr) {
             if (steps > out.pre_spr)
@@ -126,5 +145,14 @@ Search de_novo(const Data& data, std::uint32_t seed, int threads, Progress* prog
     out.spr_s = elapsed(start);
     if (progress) progress->finish(Phase::spr,report.attempts);
     return out;
+}
+} // namespace
+Search de_novo(const Data& data, std::uint32_t seed, int threads, Progress* progress) {
+    bool ignored=false;
+    return build(data,seed,threads,progress,nullptr,ignored);
+}
+Tree detail::restart_free(const Data& data,std::uint32_t seed,Progress* progress,
+                          const std::string& reference,bool& repeated) {
+    return build(data,seed,1,progress,&reference,repeated).tree;
 }
 } // namespace ml

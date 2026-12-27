@@ -5,6 +5,10 @@
 #include <htslib/kstring.h>
 #include <openssl/evp.h>
 
+#include <bit>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include <charconv>
 #include <climits>
 #include <cmath>
@@ -467,6 +471,64 @@ View parse_alleles(View ref, View alt, View filter, const Lines& in,
     return reason;
 }
 
+// Common sparse VCF: exactly one haploid GT byte per sample and two
+// known SNP alleles. Validate every byte before publishing any counts or
+// sparse calls. Other rows (including malformed ones) use the general
+// decoder so its detailed sample-specific diagnostics are preserved.
+bool binary_counts(View row,int n,const std::vector<Base>& alleles,Counts& counts) {
+#if defined(__SSE2__)
+    if (n<16 || alleles.size()!=2) return false;
+    int ones=0,dots=0,i=0;
+    // Leave a scalar tail. Even the last 16-byte load has a real trailing tab.
+    for (;i+8<n;i+=8) {
+        auto bytes=_mm_loadu_si128(reinterpret_cast<const __m128i*>(row.data()+2*i));
+        auto mask=[&](char ch) {
+            return unsigned(_mm_movemask_epi8(_mm_cmpeq_epi8(bytes,_mm_set1_epi8(ch))));
+        };
+        if (mask('\t')!=0xaaaa) return false;
+        auto zero=mask('0');
+        if (zero==0x5555) continue;
+        auto one=mask('1'),dot=mask('.');
+        if ((zero|one|dot)!=0x5555) return false;
+        ones+=std::popcount(one);
+        dots+=std::popcount(dot);
+    }
+    for (;i<n;++i) {
+        if (i+1<n && row[2*i+1]!='\t') return false;
+        char call=row[2*i];
+        if (call=='1') ++ones;
+        else if (call=='.') ++dots;
+        else if (call!='0') return false;
+    }
+    counts[alleles[0]]=n-ones-dots;
+    counts[alleles[1]]=ones;
+    return true;
+#else
+    (void)row; (void)n; (void)alleles; (void)counts;
+    return false;
+#endif
+}
+void binary_differences(View row,const std::vector<Base>& alleles,Base ref,int column,Data& d) {
+    char same=ref==alleles[0]?'0':'1';
+    auto append=[&](int v) {
+        char call=row[2*v];
+        append_difference(d.tips[v],column,call=='.'?unknown:alleles[call-'0']);
+    };
+    int i=0;
+#if defined(__SSE2__)
+    auto common=_mm_set1_epi8(same);
+    for (;i+8<d.n();i+=8) {
+        auto bytes=_mm_loadu_si128(reinterpret_cast<const __m128i*>(row.data()+2*i));
+        auto bits=0x5555u&~unsigned(_mm_movemask_epi8(_mm_cmpeq_epi8(bytes,common)));
+        while (bits) {
+            append(i+std::countr_zero(bits)/2);
+            bits&=bits-1;
+        }
+    }
+#endif
+    for (;i<d.n();++i) if (row[2*i]!=same) append(i);
+}
+
 void read_vcf(Lines& in, View first, Data& data) {
     data.format = "VCF";
     const bool phase_prefix = read_vcf_header(in, first, data);
@@ -517,14 +579,16 @@ void read_vcf(Lines& in, View first, Data& data) {
         Counts counts{};
         // Every nonempty cell requires at least one byte. At the minimum
         // possible row length we can check separators at known offsets.
-        if (format.count == 1 && fields.rest.size() == 2 * calls.size() - 1) {
+        const bool single=format.count==1 && fields.rest.size()==2*calls.size()-1;
+        const bool binary=single && reason.empty() && binary_counts(fields.rest,data.n(),alleles,counts);
+        if (single && !binary) {
             for (std::size_t i = 0; i < calls.size(); ++i) {
                 if (i && fields.rest[2*i - 1] != '\t') in.bad("malformed sample columns");
                 const auto b = haploid(fields.rest[2*i], alleles, in, data.samples[i]);
                 calls[i] = b;
                 if (b < unknown) ++counts[b];
             }
-        } else {
+        } else if (!single) {
             for (int i = 0; i < data.n(); ++i) {
                 if (fields.done) bad_call(in, data.samples[i], "missing sample column");
                 const View cell = fields.take('\t');
@@ -546,7 +610,8 @@ void read_vcf(Lines& in, View first, Data& data) {
             const Base ref = consensus(data, counts);
             data.sites.push_back({pos, std::string(fixed[3]) + "," + std::string(fixed[4]),
                                   ref, counts});
-            for (int i = 0; i < data.n(); ++i) {
+            if (binary) binary_differences(fields.rest,alleles,ref,index,data);
+            else for (int i = 0; i < data.n(); ++i) {
                 if (calls[i] != ref) append_difference(data.tips[i], index, calls[i]);
             }
         }

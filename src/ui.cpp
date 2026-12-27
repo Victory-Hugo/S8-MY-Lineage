@@ -419,6 +419,12 @@ void example(const Terminal& t,int width,View en,View zh,std::initializer_list<V
 
 void version() {
     auto t=Terminal::detect(STDOUT_FILENO);
+    // Keep the uncoloured version prefix available to an offline package
+    // checker without having to execute an extracted binary.
+    if (!t.color) {
+        std::cout<<MY_PROGRAM_NAME " " MY_VERSION " (Delphy MP "<<revision<<")\n";
+        return;
+    }
     std::cout<<t.paint(cyan,MY_PROGRAM_NAME)<<" "<<t.paint(purple,MY_VERSION)
              <<" (Delphy MP "<<revision<<")\n";
 }
