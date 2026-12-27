@@ -1,0 +1,10 @@
+{
+  "old_samples": 5000,
+  "total_samples": 10000,
+  "required_splits": 4997,
+  "binary_splits": 9997,
+  "variable_sites": 9997,
+  "truth_fitch_steps": 9997,
+  "input_order": "interleaved",
+  "bad_swap_preserves_ids": true
+}

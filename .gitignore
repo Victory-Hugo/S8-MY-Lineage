@@ -1,0 +1,16 @@
+/build*/
+/baseline/
+/logs/
+/runs/
+/stage*/
+/tmp/
+/dist/
+/audit/
+/bench-data/
+/bin/
+/reports/
+/MY-Lineage-handoff/*
+!/MY-Lineage-handoff/tests/
+!/MY-Lineage-handoff/vendor/
+/MY-Lineage-handoff/vendor/*
+!/MY-Lineage-handoff/vendor/delphy-mp-cpp.zip
