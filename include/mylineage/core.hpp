@@ -10,6 +10,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -55,6 +56,7 @@ struct Data {
     double read_s{}, encode_s{};
     int n() const { return static_cast<int>(samples.size()); }
 };
+bool valid_id(std::string_view id);
 Data read_data(const fs::path& file, Progress* progress=nullptr);
 std::string sha256_file(const fs::path& file, Progress* progress=nullptr);
 
@@ -107,12 +109,28 @@ struct SprStats {
     std::vector<std::string> witnesses;
     std::int64_t prunes{}, prunes_with_old{}, scored{}, bounded{};
 };
+// One round of split-preserving SPR with sparse incremental costs.
+struct SparseSpr {
+    std::int64_t attempts{},attempts_with_old{},accepted{},accepted_with_old{},sweeps{},visited{};
+    Score before{},after{};
+    bool converged{};
+    double seconds{};
+};
+// Insertion candidates of a backbone run. Empty in the fast mode.
+struct InsertionStats {
+    std::vector<std::pair<std::string,Score>> candidates; // in order of evaluation
+    std::string chosen;
+    double scale{};
+    std::int64_t placed{},tied{},cutoffs{},visited{};
+};
 struct Search {
     Tree tree;
     Score initial{}, pre_spr{}, post_spr{};
     double initial_s{}, reorder_s{}, spr_s{};
     int reorder_rounds{};
     SprStats spr;
+    InsertionStats insertion;
+    std::vector<SparseSpr> sparse;
     std::vector<std::string> notes;
 };
 Search de_novo(const Data&, std::uint32_t seed, int threads, Progress* progress=nullptr);

@@ -1,5 +1,6 @@
 #pragma once
 #include "tree.hpp"
+#include <functional>
 #include <memory>
 namespace ml {
 struct Alternative {
@@ -69,7 +70,11 @@ Regraft regrafts(const Tree&,const Data&,const Constraint&,int x,int parent,int 
                  const std::vector<Edge>* only=nullptr, bool all_scores=false);
 bool spr_step(Tree&,const Data&,const Constraint&,int x,int parent,SprStats&,int threads=1,
               const std::vector<Edge>* only=nullptr);
-Search constrained(const Data&,const Constraint&,std::uint32_t seed,int threads,Progress* progress=nullptr);
+// legacy: insertion and 12 to 192 exact cuts as in 0.1.0. wide adds a broader
+// placement search and repeated sparse SPR passes over the whole tree.
+enum class Placement { legacy, wide };
+Search constrained(const Data&,const Constraint&,std::uint32_t seed,int threads,Progress* progress=nullptr,
+                   Placement mode=Placement::legacy);
 namespace detail {
 using Destinations=std::vector<std::pair<Edge,Score>>;
 // Each row is sorted by residual edge. Values are deltas to the same
@@ -81,5 +86,37 @@ std::vector<Destinations> batch_deltas(const Tree&,const Data&,const std::vector
 std::vector<Score> attachment_scores(const Tree& forest,const Data&,int x,int anchor,
                                     const std::vector<Edge>& edges,int threads,
                                     const std::vector<int>* columns=nullptr);
+// One insertion into the tree given just before it. cost counts new mutations
+// for the current ancestral states. Their running total never undercounts MP,
+// but a single cost may differ from the exact MP increase on that edge.
+struct Insertion {
+    int tip,start,u,v;
+    int cost,bounded_cost,ties;
+    std::int64_t visited;
+    bool cutoff; // the bounded search stopped with candidates left
+    int full_cost; // sampled insertions: best cost over all edges, else -1
+};
+struct InsertPlan {
+    std::vector<int> order; // every missing tip once
+    std::vector<int> hints; // empty, or one starting vertex per entry (-1: previous position)
+    bool exhaustive{true};
+    double scale{1};
+    std::function<void(const Insertion&)> trace;
+    std::function<void(const Tree&,const Insertion&)> observer; // copies the tree each time
+    int sample{}; // positive: only every sample-th insertion reaches the observer
+};
+// Binary starter only. The result displays every old split of start.
+Tree insert_tips(const Tree& start,const Data&,int anchor,const InsertPlan&,std::uint32_t seed,
+                 Progress* progress=nullptr);
+// Score every edge of every intermediate tree. Accepts polytomies. Returns the
+// full MP score after each insertion.
+std::vector<Score> insert_exact(Tree&,const Data&,int anchor,const std::vector<int>& order,
+                                std::uint32_t seed,int threads,Progress* progress=nullptr);
+// Exact directed cuts in a stratified random order, at most budget of them.
+void exact_cuts(Tree&,const Data&,const Constraint&,std::uint32_t seed,int budget,int threads,
+                SprStats&,Score& current,Progress* progress=nullptr,std::uint64_t counted=0);
+// Split-preserving sparse SPR on a complete binary tree. Never returns a worse tree.
+SparseSpr sparse_spr(Tree&,const Data&,const Constraint&,std::uint32_t seed,std::int64_t limit,
+                     int threads,Progress* progress=nullptr,double scale=1);
 }
 } // namespace ml

@@ -1,6 +1,6 @@
 # 版本与依赖
 
-🧬MY-Lineage 0.2.1，Linux x86-64。本次离线构建采用 GCC 13.3.0、CMake 3.28.3、C++20、Boost 1.83 头文件、HTSlib 1.24、zlib 1.3、OpenSSL 3.0.13 和 nlohmann/json 3.12.0。发行二进制使用 Release 优化和 x86 POPCNT。CMake 默认编译不要求 POPCNT。
+🧬MY-Lineage 0.2.4，Linux x86-64。本次离线构建采用 GCC 13.3.0、CMake 3.28.3、C++20、Boost 1.83 头文件、HTSlib 1.24、zlib 1.3、OpenSSL 3.0.13 和 nlohmann/json 3.12.0。发行二进制使用 Release 优化和 x86 POPCNT。CMake 默认编译不要求 POPCNT。
 
 | 组成 | 版本与许可 |
 |---|---|

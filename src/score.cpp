@@ -1,6 +1,7 @@
 #include "mylineage/refinement.hpp"
 #include "neighborhood.hpp"
 #include "tbr.hpp"
+#include "evidence.hpp"
 
 #include <bit>
 #include <atomic>
@@ -498,6 +499,62 @@ Score score(const Tree& t,const Data& d,int threads) {
     }).sum;
 }
 namespace detail {
+// Stream one slab at a time. Non-informative columns cannot change an
+// NNI score or exceed the site floor. Padding is unknown in all tips.
+AuditCounts trace_columns(const Tree& t,const Data& d,const Scan& scan,const VoteSink& emit,
+                           const std::function<void(int,int)>& terminal) {
+    AuditCounts result;
+    result.steps.resize(d.sites.size());
+    result.terminal_repeats.resize(t.n);
+    for (std::size_t j=0;j<d.sites.size();++j) {
+        Pattern pat(d.sites[j]);
+        if (pat.repeated<=1) result.steps[j]=pat.floor();
+    }
+    Rooted r(t,Canonical(t,d).anchor);
+    auto raw=evaluate<true>(t,d,true,1,0,true,[&](auto& b,int len,Partial& p){
+        p.sum+=b.template postorder<true>(r,len,&result.steps);
+        b.preorder(r,len);
+        auto column=[&](int j,int bit){return b.columns->positions.at(b.first+j*width+bit);};
+        for (int j=0;j<len;++j) {
+            Word recurrent=0;
+            for (int bit=0;bit<b.bits(j);++bit) {
+                int s=column(j,bit);
+                if (result.steps[s]>Pattern(d.sites[s]).floor()) recurrent|=Word(1)<<bit;
+            }
+            if (!recurrent) continue;
+            // Disjoint optimal states: masking this call lowers the score by one.
+            for (int x=0;x<t.n;++x) {
+                auto other=x==r.order.front()?b.down(r.children[x][0]):b.up(x);
+                Word mask=recurrent&~overlap(b.down(x)[j],other[j]);
+                result.terminal_repeats[x]+=std::popcount(mask);
+                if (terminal) for (;mask;mask&=mask-1) terminal(x,column(j,std::countr_zero(mask)));
+            }
+        }
+        for (int k=0;k<int(scan.edges.size());++k) {
+            const auto& e=scan.edges[k];
+            if (t.adj[e.u].size()!=3 || t.adj[e.v].size()!=3) continue;
+            auto a=b.up(e.u), x=b.down(e.alternatives.at(0).x);
+            auto y=b.down(e.alternatives.at(0).y), z=b.down(e.alternatives.at(1).y);
+            for (int j=0;j<len;++j) {
+                Word use=informative(a[j],x[j],y[j],z[j]);
+                if (!use) continue;
+                Word cur=use&overlap(a[j],x[j])&overlap(y[j],z[j]);
+                Word one=use&overlap(a[j],y[j])&overlap(x[j],z[j]);
+                Word two=use&overlap(a[j],z[j])&overlap(x[j],y[j]);
+                for (Word diff=(cur^one)|(cur^two);diff;diff&=diff-1) {
+                    int bit=std::countr_zero(diff);
+                    Word m=Word(1)<<bit;
+                    emit(k,column(j,bit),int(bool(cur&m))-int(bool(one&m)),
+                         int(bool(cur&m))-int(bool(two&m)));
+                }
+            }
+        }
+    }).sum;
+    if (raw!=scan.total || std::accumulate(result.steps.begin(),result.steps.end(),Score{})!=raw)
+        throw Error(4,"evidence site sum differs from MP");
+    return result;
+}
+
 std::vector<int> column_steps(const Tree& t,const Data& d,int threads,std::optional<Score> expected) {
     std::vector<int> counts(d.sites.size());
     for (std::size_t j=0;j<d.sites.size();++j) {

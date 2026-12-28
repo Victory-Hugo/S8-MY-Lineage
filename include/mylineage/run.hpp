@@ -11,6 +11,8 @@ struct Options {
     std::optional<std::string> outgroup;
     int threads{1};
     std::uint32_t seed{20261226};
+    bool evidence{};
+    fs::path groups,audit_tree;
 };
 int workers_used();
 void run(const Options&);

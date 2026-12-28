@@ -1,6 +1,12 @@
-# 🧬MY-Lineage 0.2.1
+# 🧬MY-Lineage 0.2.4
 
 🧬MY-Lineage 将一份已对齐的 FASTA 或单一 contig 的联合 VCF 转成两棵无支长 Newick 树。主树在旧约束允许的范围内充分解析，折叠树从主树收缩缺少局部优势的内边。可用旧树增样，输入矩阵须同时包含全部旧样本和新增样本。
+
+**0.2.4 改进旧树增样的接入位置。** 旧版在骨架较宽时会过早停止查找，新样本可能整群接错，结果还随输入顺序大幅变化。用 `-g` 增样时请加 `--search adaptive` 或 `thorough`，默认的 `fast` 仍保留旧做法。原理、实测和复核方法见 [旧树增样](docs/insertion.md)。
+
+**0.2.3 修复诊断判定。** 参考分组忽略部分样本后，按剩余有效成员集合判断归属是否唯一。重复变化异常只统计屏蔽单个观测后额外步数下降的位点。固定树复核的样本来源标记为 `audit`。
+
+**0.2.2 新增[位点、样本和分支证据](docs/evidence.md)。** 用 `--evidence` 生成逐位点分差、重复变化提示、样本异常和分支稳定性表。`--groups` 可选，适用于任意命名的参考分组。`--audit-tree` 可以直接检查已有树。所有诊断均保留输入的样本和位点，不参与建树选择。
 
 **0.2.1 加强了对局部冲突的搜索。** 用 `--search adaptive --diagnostics` 查找多列共同支持的样本集合，查看备选树、接入位置变化和逐位点分差。用 `--search thorough` 进一步检查小树和难以优化的局部结构。两种模式只接受能在原始保留列上严格降低全树简约步数的更新。默认仍为 `fast`。详见 [搜索模式和候选树比较](docs/search.md)。
 
@@ -18,8 +24,8 @@
 
 ```bash
 sha256sum -c SHA256SUMS
-tar -xzf MY-Lineage-0.2.1-linux-x86_64.tar.gz
-cd MY-Lineage-0.2.1-linux-x86_64
+tar -xzf MY-Lineage-0.2.4-linux-x86_64.tar.gz
+cd MY-Lineage-0.2.4-linux-x86_64
 export PATH="$PWD/bin:$PATH"
 🧬MY-Lineage --version
 ldd bin/🧬MY-Lineage
@@ -53,8 +59,8 @@ export PATH="$PWD/stage/bin:$PATH"
 🧬MY-Lineage -i cohort.fa.gz -o runs/one
 🧬MY-Lineage -i cohort.vcf.gz -o runs/two -t 4 --seed 20261226
 🧬MY-Lineage -i cohort.vcf.gz -o runs/compare -t 4 --search adaptive --diagnostics
-🧬MY-Lineage -i full.vcf.gz -g previous.nwk -o runs/three
-🧬MY-Lineage -i full.fa -g previous.nwk --backbone-mode exact --outgroup S001 -o runs/four
+🧬MY-Lineage -i full.vcf.gz -g previous.nwk --search adaptive -o runs/three
+🧬MY-Lineage -i full.fa -g previous.nwk --search adaptive --backbone-mode exact --outgroup S001 -o runs/four
 ```
 
 | 参数 | 用法 |
@@ -63,7 +69,10 @@ export PATH="$PWD/stage/bin:$PATH"
 | `-o, --out-dir` | 必填。新目录或空目录。拒绝当前工作目录、非空目录和指向目录的符号链接 |
 | `-g, --backbone` | 可选。单棵旧 Newick。叶名与全部输入样本精确匹配。也可保持原叶集重新评估 |
 | `--backbone-mode` | 仅与 `-g` 同用。默认 `refine` 允许细化旧多叉。 `exact` 禁止引入额外的旧叶划分 |
-| `--search` | `fast` 复现 0.1.0，`adaptive` 自动局部搜索，`thorough` 完成自适应搜索后继续深化。默认 `fast` |
+| `--search` | `fast` 复现 0.1.0，`adaptive` 自动局部搜索，并在增样时扩大接入位置的查找范围，`thorough` 完成自适应搜索后继续深化。默认 `fast` |
+| `--evidence` | 在 evidence/ 中生成 5 张诊断表，适用于 FASTA 和单 contig VCF |
+| `--groups FILE` | 导入分组 TSV，自动启用证据并增加 4 张对照表 |
+| `--audit-tree FILE` | 固定已有 Newick 主树复核，自动启用证据，要求叶名与输入完全一致 |
 | `--diagnostics` | 额外保存区域表、敏感性表、备选树差异表和至多三组完整备选树 |
 | `--outgroup` | 现有叶名。只改变显示根，所有评分及边 ID 仍按无根树定义 |
 | `-t, --threads` | 正整数，默认 1。限制同时工作的线程总数。位点块和独立起点可并行，单个 Delphy 建树过程大部分串行 |
@@ -101,7 +110,7 @@ env -u NO_COLOR 🧬MY-Lineage --help
 | `primary.nwk` | 主拓扑。除精确保留旧多叉外为全二叉树 |
 | `collapsed.nwk` | 一次性收缩主树得到，保留有局部优势的分支及每组旧划分至少一个代表 |
 | `edges.tsv` | 每条主树内边的候选分数差、合法性、约束来源和折叠后的序号 |
-| `constraints.tsv` | 每条必需旧划分对应的主树及保留边，含同分与冲突统计。无旧树时仅表头 |
+| `constraints.tsv` | 每条必需旧划分对应的主树及保留边，含同分与冲突统计，以及划分两侧的新增样本数。无旧树时仅表头 |
 | `samples.tsv` | 输入顺序、角色、已知和未知数、同型组、两棵树的规范 DFS 序号 |
 | `run.json` | 参数、文件摘要、完整 MP 分数、移动及折叠统计、计时、内存和回读结果 |
 

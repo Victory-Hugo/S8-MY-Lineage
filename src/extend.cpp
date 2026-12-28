@@ -178,55 +178,6 @@ Tree extend_binary(const Tree& start, const Data& data, const Constraint& constr
     return chosen;
 }
 
-// In exact mode a genuine polytomy cannot be handed to the 3-slot Utree.
-// Score an isolated new leaf against every real edge. The same bidirectional
-// Sankoff workspace used by constrained SPR supports partial components, so
-// no arbitrary binary resolution can lower the score. The edge list begins
-// in canonical order and preserves the orientation of every old component.
-Tree extend_polytomy(Tree tree, const Data& data, const Constraint& constraint,
-                     std::mt19937& rng, int threads, Progress* progress) {
-    std::vector<Edge> edges;
-    {
-        Canonical c(tree, data, constraint.anchor);
-        auto append = [&](int u) {
-            for (int v : c.children[u]) edges.emplace_back(u, v);
-        };
-        append(c.root);
-        for (auto it = c.inner.rbegin(); it != c.inner.rend(); ++it) append(*it);
-    }
-    int inserted=0;
-    for (int x = 0; x < data.n(); ++x) {
-        if (tree.active(x)) continue;
-        auto costs = detail::attachment_scores(tree, data, x, constraint.anchor, edges, threads);
-        Score best = *std::min_element(costs.begin(), costs.end());
-        // Distinct tips with identical calls remain distinct. If an exact
-        // duplicate's pendant edge ties for minimum MP, prefer that placement
-        // over other equally parsimonious locations at the polytomy.
-        std::vector<std::size_t> ties, duplicates;
-        for (std::size_t j = 0; j < edges.size(); ++j) {
-            if (costs[j] != best) continue;
-            ties.push_back(j);
-            int v = edges[j].second;
-            if (tree.leaf(v) && data.tips[v] == data.tips[x]) duplicates.push_back(j);
-        }
-        const auto& pool = duplicates.empty() ? ties : duplicates;
-        const auto i = pool[std::uniform_int_distribution<std::size_t>(0, pool.size() - 1)(rng)];
-        auto [u, v] = edges[i];
-        int w = tree.insert(x, u, v);
-        edges[i] = {u, w};
-        edges.emplace_back(w, v);
-        edges.emplace_back(w, x);
-        if (data.n() <= 128 && score(tree, data, threads) != best)
-            throw Error(4, "multifurcating insertion disagrees with full rescoring");
-        if (progress) progress->update(++inserted);
-    }
-    constraint.check(tree, "exact multifurcating insertion");
-    if (progress) {
-        progress->finish(Phase::insert,inserted);
-        progress->skip(Phase::reorder);
-    }
-    return tree;
-}
 } // namespace
 
 Tree extend(Tree start, const Data& data, const Constraint& constraint,
@@ -254,6 +205,142 @@ Tree extend(Tree start, const Data& data, const Constraint& constraint,
     }
     if (!constraint.exact) throw Error(4, "unrefined starter in refine mode");
     if (progress) progress->begin(Phase::insert,data.n()-constraint.m);
-    return extend_polytomy(std::move(start), data, constraint, rng, threads, progress);
+    std::vector<int> order;
+    for (int x = 0; x < data.n(); ++x) if (!start.active(x)) order.push_back(x);
+    detail::insert_exact(start, data, constraint.anchor, order, seed, threads, progress);
+    constraint.check(start, "exact multifurcating insertion");
+    if (progress) {
+        progress->finish(Phase::insert,order.size());
+        progress->skip(Phase::reorder);
+    }
+    return start;
 }
+
+namespace detail {
+namespace {
+Tree partial_tree(const delphy::Utree& src) {
+    Tree out(src.num_tips);
+    out.adj.resize(src.num_tips + src.num_inner_nodes_so_far);
+    for (int u = 0; u < out.size(); ++u) for (int arc : src.nodes[u].arcs)
+        if (arc != delphy::k_no_arc && u < src.target(arc)) out.link(u, src.target(arc));
+    out.validate(false);
+    return out;
+}
+} // namespace
+
+// A genuine polytomy cannot be handed to the 3-slot Utree. Score an isolated
+// new leaf against every real edge. The same bidirectional Sankoff workspace
+// used by constrained SPR supports partial components, so no arbitrary binary
+// resolution can lower the score. The edge list begins in canonical order and
+// preserves the orientation of every old component.
+std::vector<Score> insert_exact(Tree& tree, const Data& data, int anchor, const std::vector<int>& order,
+                                std::uint32_t seed, int threads, Progress* progress) {
+    std::mt19937 rng(seed);
+    std::vector<Edge> edges;
+    {
+        Canonical c(tree, data, anchor);
+        auto append = [&](int u) {
+            for (int v : c.children[u]) edges.emplace_back(u, v);
+        };
+        append(c.root);
+        for (auto it = c.inner.rbegin(); it != c.inner.rend(); ++it) append(*it);
+    }
+    std::vector<Score> path;
+    for (int x : order) {
+        auto costs = attachment_scores(tree, data, x, anchor, edges, threads);
+        Score best = *std::min_element(costs.begin(), costs.end());
+        // Distinct tips with identical calls remain distinct. If an exact
+        // duplicate's pendant edge ties for minimum MP, prefer that placement
+        // over other equally parsimonious locations.
+        std::vector<std::size_t> ties, duplicates;
+        for (std::size_t j = 0; j < edges.size(); ++j) {
+            if (costs[j] != best) continue;
+            ties.push_back(j);
+            int v = edges[j].second;
+            if (tree.leaf(v) && data.tips[v] == data.tips[x]) duplicates.push_back(j);
+        }
+        const auto& pool = duplicates.empty() ? ties : duplicates;
+        const auto i = pool[std::uniform_int_distribution<std::size_t>(0, pool.size() - 1)(rng)];
+        auto [u, v] = edges[i];
+        int w = tree.insert(x, u, v);
+        edges[i] = {u, w};
+        edges.emplace_back(w, v);
+        edges.emplace_back(w, x);
+        if (data.n() <= 128 && score(tree, data, threads) != best)
+            throw Error(4, "edge insertion disagrees with full rescoring");
+        path.push_back(best);
+        if (progress) progress->update(path.size());
+    }
+    return path;
+}
+
+Tree insert_tips(const Tree& start, const Data& data, int anchor, const InsertPlan& plan,
+                 std::uint32_t seed, Progress* progress) {
+    if (!start.binary() || (!plan.hints.empty() && plan.hints.size() != plan.order.size()))
+        throw Error(4, "invalid insertion plan");
+    std::mt19937 rng(seed);
+    auto input = delphy_bridge::to_maple(data);
+    auto partial = restore(start, data, input, anchor, nullptr);
+    std::vector<Edge> order;
+    order.reserve(plan.order.size());
+    for (std::size_t i = 0; i < plan.order.size(); ++i)
+        order.emplace_back(plan.order[i], plan.hints.empty() || plan.hints[i] < 0
+                                              ? delphy::k_no_node : plan.hints[i]);
+    delphy::Placement_options options;
+    options.exhaustive = plan.exhaustive;
+    options.threshold_scale = plan.scale;
+    options.sample = plan.sample;
+    for (const auto& s : data.samples) options.groups.push_back(s.group);
+    if (plan.observer || plan.trace)
+        options.observer = [&](const delphy::Utree& tree, const delphy::Placement& p) {
+            Insertion x{p.tip, p.start, p.u, p.v, p.cost, p.start_cost, p.ties, p.visited, p.cutoff,
+                        p.full_cost};
+            if (plan.trace) plan.trace(x);
+            if (plan.observer && (plan.sample <= 0 || p.full_cost >= 0))
+                plan.observer(partial_tree(tree), x);
+        };
+    auto done = delphy::extend_partial_tree(std::move(partial), input.tip_descs, order, rng,
+        [progress](int completed, int) { if (progress) progress->update(completed); }, &options);
+    return delphy_bridge::from_utree(done);
+}
+
+SparseSpr sparse_spr(Tree& tree, const Data& data, const Constraint& constraint, std::uint32_t seed,
+                     std::int64_t limit, int threads, Progress* progress, double scale) {
+    SparseSpr out;
+    const auto begin = Clock::now();
+    out.before = out.after = score(tree, data, threads);
+    if (!tree.binary() || limit <= 0) return out;
+    auto input = delphy_bridge::to_maple(data);
+    auto utree = restore(tree, data, input, constraint.anchor, nullptr);
+    if (utree.count_deltas() != out.before) throw Error(4, "SPR traceback disagrees with MP score");
+    delphy::Backbone backbone;
+    for (int rank : constraint.rank) backbone.old.push_back(rank > 0);
+    // Mark every edge displaying a required split. restore() renumbers inner
+    // vertices, so project its own topology.
+    backbone.required.resize(utree.arcs.size() / 2);
+    for (auto [edge, group] : project(delphy_bridge::from_utree(utree), constraint).groups)
+        backbone.required[utree.find_arc(int(edge >> 32), int(edge & 0xffffffffu)) / 2] = true;
+    std::mt19937 rng(seed);
+    auto report = delphy::spr_refine_backbone(utree, input.tip_descs, backbone, rng, limit, scale,
+        [progress](std::int64_t attempts, std::int64_t) { if (progress) progress->update(attempts); });
+    out.attempts = report.attempts;
+    out.attempts_with_old = report.attempts_with_old;
+    out.accepted = report.accepted;
+    out.accepted_with_old = report.accepted_with_old;
+    out.sweeps = report.sweeps;
+    out.visited = report.visited;
+    out.converged = report.converged;
+    auto candidate = delphy_bridge::from_utree(utree);
+    constraint.check(candidate, "sparse SPR");
+    auto steps = score(candidate, data, threads);
+    if (steps > utree.count_deltas()) throw Error(4, "sparse SPR score exceeds its mutation count");
+    if (steps > out.before) throw Error(4, "sparse SPR increased MP");
+    if (steps < out.before) {
+        tree = std::move(candidate);
+        out.after = steps;
+    }
+    out.seconds = elapsed(begin);
+    return out;
+}
+} // namespace detail
 } // namespace ml

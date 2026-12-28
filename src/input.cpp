@@ -121,6 +121,8 @@ public:
     }
 };
 
+} // namespace
+
 // Reject invalid UTF-8, overlong forms, surrogate code points and C0/C1
 // controls. Preserve all other bytes exactly, including internal spaces.
 bool valid_id(View id) {
@@ -147,6 +149,7 @@ bool valid_id(View id) {
     return true;
 }
 
+namespace {
 void add_sample(Data& data, View name, const Lines& in) {
     if (!valid_id(name)) in.bad("empty, non-UTF-8 or control character in sample ID");
     if (data.n() >= INT_MAX / 2) throw Error(5, "sample count exceeds tree capacity");

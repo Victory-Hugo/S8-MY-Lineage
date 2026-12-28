@@ -3,8 +3,10 @@ README.md
 docs/delphy.md
 docs/dependencies.md
 docs/development.md
+docs/evidence.md
 docs/help.png
 docs/input.md
+docs/insertion.md
 docs/progress.png
 docs/search.md
 docs/terminal.png
@@ -32,6 +34,8 @@ src/delphy.cpp
 src/delphy_internal.hpp
 src/diagnostics.cpp
 src/diagnostics.hpp
+src/evidence.cpp
+src/evidence.hpp
 src/extend.cpp
 src/input.cpp
 src/main.cpp
@@ -57,13 +61,16 @@ tests/audit_test.cpp
 tests/audit_vcf.cmake
 tests/cli_test.cpp
 tests/delphy_test.cpp
+tests/evidence_test.cpp
 tests/input_test.cpp
+tests/insertion_benchmark.cpp
 tests/neighborhood_test.cpp
 tests/nni_test.cpp
 tests/oracle.hpp
 tests/output_oracle.cpp
 tests/package_test.cpp
 tests/pipeline_test.cpp
+tests/placement_test.cpp
 tests/queue_trace.cpp
 tests/regional_graft_test.cpp
 tests/search_benchmark.cpp

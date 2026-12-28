@@ -51,7 +51,10 @@ void load(const fs::path& dir,Alignment& data,std::vector<Test>& checks,std::vec
     std::ifstream meta(dir/"run.json");
     Json run;
     require(bool(meta>>run) && run.at("status")=="ok" && run.at("input_format")=="VCF" &&
-            run.at("backbone_mode").is_null(),"requires successful de novo VCF output");
+            run.at("backbone_mode").is_null(),"requires successful unconstrained VCF output");
+    const bool fixed=run.contains("search") && run["search"].value("mode","")=="audit";
+    // 0.2.2 audit outputs still used de_novo in the role column.
+    const bool legacy=fixed && run.value("version","")=="0.2.2";
     auto& info=run.at("data");
     std::size_t next=info.at("sites_used");
     if (checks.empty()) sites=next;
@@ -62,7 +65,7 @@ void load(const fs::path& dir,Alignment& data,std::vector<Test>& checks,std::vec
     int k=0;
     while (std::getline(f,text)) {
         auto row=split(text);
-        require(row.size()>=5 && std::stoi(row[1])==k+1 && row[2]=="de_novo","sample table order");
+        require(row.size()>=5 && std::stoi(row[1])==k+1 && row[2]==(fixed && !legacy?"audit":"de_novo"),"sample table order");
         if (checks.empty()) {
             require(data.ids.emplace(row[0],k).second,"duplicate sample");
             data.names.push_back(row[0]);
@@ -78,7 +81,8 @@ void load(const fs::path& dir,Alignment& data,std::vector<Test>& checks,std::vec
             Newick((dir/small).c_str()).parse(data,false),score,negative});
     };
     Score primary=run.at("score").at("final");
-    add("primary","primary.nwk","collapsed.nwk",primary,0);
+    Score negative=fixed?run.at("nni").at("legal_negative_final").get<Score>():0;
+    add("primary","primary.nwk","collapsed.nwk",primary,negative);
     if (!run.contains("search") || !run["search"].at("diagnostics").get<bool>()) return;
     std::ifstream table(dir/"alternatives.tsv");
     require(bool(std::getline(table,text)),"missing alternatives.tsv");
@@ -243,7 +247,7 @@ struct Stream {
 };
 } // namespace
 int main(int argc,char** argv) try {
-    require(argc>=3,"usage: audit_vcf SNP.vcf[.gz] DE_NOVO_DIR [DE_NOVO_DIR ...]");
+    require(argc>=3,"usage: audit_vcf SNP.vcf[.gz] OUTPUT_DIR [OUTPUT_DIR ...]");
     Alignment data;
     std::vector<Test> tests;
     std::vector<Score> missing;

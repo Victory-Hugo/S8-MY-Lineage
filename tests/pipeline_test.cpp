@@ -45,8 +45,9 @@ Score optimum(const Matrix& matrix,int& count) {
 }
 } // namespace
 int main() try {
-    int old_commits=0,locked=0,trees=0,tiny=0,hits=0;
+    int candidates=0,old_commits=0,locked=0,trees=0,tiny=0,hits=0;
     Score worst=0;
+    std::int64_t sparse_moves=0;
     for (int seed=0;seed<200;++seed) try {
         Random task(seed+700);
         auto& d=task.data;
@@ -65,6 +66,19 @@ int main() try {
         old_commits+=extended.spr.accepted_with_old;
         locked+=b.m==data.n();
         verify(data,m,&b,extended);
+        {
+            auto wide=constrained(data,b,seed,1,nullptr,Placement::wide);
+            auto again=constrained(data,b,seed,3,nullptr,Placement::wide);
+            require(wide.tree==again.tree && wide.post_spr==again.post_spr,"placement depends on threads");
+            auto lowest=wide.pre_spr;
+            for (const auto& [name,value]:wide.insertion.candidates) lowest=std::min(lowest,value);
+            require(lowest==wide.pre_spr,"a better insertion candidate was discarded");
+            candidates+=int(wide.insertion.candidates.size());
+            for (const auto& r:wide.sparse) sparse_moves+=r.accepted;
+            // The previous insertion heuristic is always one of the candidates.
+            if (!wide.insertion.candidates.empty()) require(wide.pre_spr<=extended.pre_spr,"wide insertion raised MP");
+            verify(data,m,&b,wide);
+        }
         auto free=de_novo(data,seed,1);
         verify(data,m,nullptr,free);
         if (seed<80 && data.n()<=7) {
@@ -75,9 +89,9 @@ int main() try {
     } catch (const std::exception& e) {
         throw std::runtime_error("seed "+std::to_string(seed)+" "+e.what());
     }
-    require(old_commits>0 && locked>0 && tiny==40,"pipeline coverage");
+    require(candidates>0 && sparse_moves>0 && old_commits>0 && locked>0 && tiny==40,"pipeline coverage");
     std::cout<<"PASS random pipeline cases=200 constrained + 200 de novo, accepted_with_old="
              <<old_commits<<" all_old="<<locked<<" exhaustive_topologies="<<trees
-             <<" optimal="<<hits<<"/"<<tiny<<" worst_gap="<<worst<<'\n';
+             <<" insertion_candidates="<<candidates<<" sparse_moves="<<sparse_moves<<" optimal="<<hits<<"/"<<tiny<<" worst_gap="<<worst<<'\n';
     return 0;
 } catch (const std::exception& e) {std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}

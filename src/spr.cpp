@@ -388,40 +388,133 @@ bool detail::scored_spr(Tree& t,const Data& d,const Constraint& b,int x,int p,Sp
                         int threads,Score& current) {
     return apply(t,d,b,x,p,stats,threads,nullptr,current,false);
 }
-Search constrained(const Data& d,const Constraint& b,std::uint32_t seed,int threads,Progress* progress) {
+namespace {
+// The upstream stopping threshold misses the best edge of many new tips once
+// the backbone holds a wide range of sequences. Six times that threshold gave
+// the same tree as sixteen times on 73,206 tips (see docs/insertion.md).
+constexpr double insertion_scale=6;
+constexpr double spr_scale=2;
+// Exact all-edge insertion, in word operations, for small inputs only.
+constexpr double exact_work=2e8;
+
+// Attempts of consecutive rounds share one open-ended meter.
+struct Offset final:Progress {
+    Progress* ui{};
+    Count base{},last{};
+    void update(Count n) noexcept override { last=base+n; ui->update(last); }
+    void begin(Phase,Count,int) noexcept override {}
+    void finish(Phase,Count) noexcept override {}
+    void skip(Phase) noexcept override {}
+};
+
+// Build several complete trees on the same backbone and keep the lowest score.
+// The earlier heuristic stays a candidate, so this never raises its MP.
+void insert_wide(Search& out,const Tree& base,const Data& d,const Constraint& b,std::uint32_t seed,
+                 int threads,Progress* progress) {
+    auto start=Clock::now();
+    auto& stats=out.insertion;
+    detail::InsertPlan plan;
+    for (int i=0;i<d.n();++i) if (!base.active(i)) plan.order.push_back(i);
+    // Names, not input positions, so a permuted alignment adds the same tips
+    // in the same order.
+    std::sort(plan.order.begin(),plan.order.end(),[&](int x,int y){return d.samples[x].id<d.samples[y].id;});
+    plan.exhaustive=false;
+    plan.scale=stats.scale=insertion_scale;
+    plan.trace=[&](const detail::Insertion& x) {
+        ++stats.placed;
+        stats.tied+=x.ties>1;
+        stats.cutoffs+=x.cutoff;
+        stats.visited+=x.visited;
+    };
+    const auto count=plan.order.size();
+    auto consider=[&](const std::string& name,Tree tree) {
+        b.check(tree,name+" insertion");
+        auto value=score(tree,d,threads);
+        if (stats.candidates.empty() || value<out.pre_spr) {
+            out.tree=std::move(tree);
+            out.pre_spr=value;
+            stats.chosen=name;
+        }
+        stats.candidates.emplace_back(name,value);
+    };
+    if (progress) progress->begin(Phase::insert,count);
+    consider("wide",detail::insert_tips(base,d,b.anchor,plan,seed,progress));
+    out.initial=out.pre_spr;
+    if (progress) progress->finish(Phase::insert,count);
+    out.initial_s=elapsed(start);
+    start=Clock::now();
+    if (progress) progress->begin(Phase::reorder_pass,count,1);
+    consider("bounded",extend(base,d,b,seed,threads));
+    if (8.0*count*d.n()*(d.sites.size()/64+1)<=exact_work) {
+        auto tree=base;
+        detail::insert_exact(tree,d,b.anchor,plan.order,seed,threads);
+        consider("exact",std::move(tree));
+    }
+    if (progress) progress->finish(Phase::reorder,1);
+    out.reorder_rounds=stats.chosen!="wide";
+    out.reorder_s=elapsed(start);
+}
+} // namespace
+
+void detail::exact_cuts(Tree& t,const Data& d,const Constraint& b,std::uint32_t seed,int budget,int threads,
+                        SprStats& stats,Score& current,Progress* progress,std::uint64_t counted) {
+    auto floor=lower_bound(d);
+    std::mt19937 rng(seed);
+    auto order=cuts(t,b,rng);
+    int cursor=0;
+    stats.stop_reason="prune_limit";
+    for (int i=0;i<budget;++i) {
+        bool optimum=current==floor;
+        if (optimum && i>=4) { stats.stop_reason="site_lower_bound"; break; }
+        if (cursor>=int(order.size())) { stats.stop_reason="all_cuts_exhausted"; break; }
+        auto [x,p]=order[cursor++];
+        if (apply(t,d,b,x,p,stats,threads,nullptr,current,optimum)) {
+            order=cuts(t,b,rng); cursor=0;
+        }
+        if (progress) progress->update(counted+stats.prunes);
+    }
+}
+
+Search constrained(const Data& d,const Constraint& b,std::uint32_t seed,int threads,Progress* progress,
+                   Placement mode) {
     Search out;
     auto start=Clock::now();
     Tree base=b.exact ? b.old : refine_tree(b.old,d);
     base=parse_newick(newick(base,d),d);
     auto check=project(base,b);
     if (check.lost || (b.exact && check.added)) throw Error(3,"invalid initial old projection");
-    out.tree=extend(std::move(base),d,b,seed,threads,&out,progress);
-    b.check(out.tree,"insertion");
-    out.pre_spr=out.post_spr=score(out.tree,d,threads);
-    if (!out.reorder_rounds) out.initial=out.pre_spr;
-    out.initial_s=elapsed(start)-out.reorder_s;
+    const bool wide=mode!=Placement::legacy && base.binary();
+    if (wide && b.m<d.n()) {
+        insert_wide(out,base,d,b,seed,threads,progress);
+    } else {
+        out.tree=extend(std::move(base),d,b,seed,threads,&out,progress);
+        b.check(out.tree,"insertion");
+        out.pre_spr=score(out.tree,d,threads);
+        if (!out.reorder_rounds) out.initial=out.pre_spr;
+        out.initial_s=elapsed(start)-out.reorder_s;
+    }
+    out.post_spr=out.pre_spr;
     start=Clock::now();
     if (progress) progress->begin(Phase::prune);
-    auto floor=lower_bound(d);
-    std::mt19937 rng(seed);
-    auto order=cuts(out.tree,b,rng);
-    int cursor=0;
-    int budget=d.n()<=32 ? 30*d.n() : std::clamp(50000/d.n(),12,192);
-    out.spr.stop_reason="prune_limit";
-    for (int i=0;i<budget;++i) {
-        bool optimum=out.post_spr==floor;
-        if (optimum && i>=4) { out.spr.stop_reason="site_lower_bound"; break; }
-        if (cursor>=int(order.size())) { out.spr.stop_reason="all_cuts_exhausted"; break; }
-        auto [x,p]=order[cursor++];
-        if (apply(out.tree,d,b,x,p,out.spr,threads,nullptr,out.post_spr,optimum)) {
-            order=cuts(out.tree,b,rng); cursor=0;
-        }
-        if (progress) progress->update(out.spr.prunes);
+    Offset meter;
+    meter.ui=progress;
+    if (wide) for (int round=0;round<3 && out.post_spr>lower_bound(d);++round) {
+        // A round usually ends after a pass over every directed edge without
+        // improvement. Another one, starting from fresh ancestral states, is
+        // worthwhile only while it still pays.
+        auto r=detail::sparse_spr(out.tree,d,b,seed+round,Score(30)*d.n(),threads,progress?&meter:nullptr,
+                                  spr_scale);
+        meter.base=meter.last;
+        out.post_spr=r.after;
+        out.sparse.push_back(r);
+        if ((r.before-r.after)*10000<=r.before) break;
     }
+    detail::exact_cuts(out.tree,d,b,seed,d.n()<=32 ? 30*d.n() : std::clamp(50000/d.n(),12,192),
+                       threads,out.spr,out.post_spr,progress,meter.base);
     b.check(out.tree,"post SPR");
     if (out.post_spr!=score(out.tree,d,threads)) throw Error(4,"SPR snapshot mismatch");
     out.spr_s=elapsed(start);
-    if (progress) progress->finish(Phase::prune,out.spr.prunes);
+    if (progress) progress->finish(Phase::prune,meter.base+out.spr.prunes);
     return out;
 }
 } // namespace ml

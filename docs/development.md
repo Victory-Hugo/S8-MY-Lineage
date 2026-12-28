@@ -1,6 +1,6 @@
 # 🧬MY-Lineage 开发与复核
 
-本页说明 v0.2.1 的实现、保证与命令。命令均从源码根目录启动。正式程序只读本次输入及指定的旧树，并复核自身输出。交接包的真值仅供独立验收程序使用。
+本页说明 v0.2.4 的实现、保证与命令。命令均从源码根目录启动。正式程序只读本次输入、可选参考分组及指定的树，并复核自身输出。交接包的真值仅供独立验收程序使用。
 
 ## 一次运行的边界
 
@@ -56,7 +56,7 @@ FASTA 和 VCF 的共同表示见 [输入与稀疏编码](input.md)。原始样�
 
 剪枝池对全新、单旧、全旧多叶、新旧混合四类分开打乱后轮流取样。小树 N ≤ 32 至多尝试 30N 个方向，大树预算为整数 50000/N 夹在 12 到 192 之间。提交后重建剪枝池。若已达到每列已知状态种数给出的全局下界，最多检查四个方向的合法性，跳过确定不可能改善的分数计算。独立于此预算，最后仍穷尽合法 NNI。
 
-`spr.unit` 在增样时为 destination，记录实际枚举的目的边。另列剪枝次数、已评分和由下界排除的候选数。 `attempted_with_old` 指被剪侧包含旧叶的目的边数。无约束时上游统计单位为 prune。Release 记录有限数量的代表性提交。Debug 还保留受约束剪接的逐候选记录。见证中的节点编号仅对应移动当时的内存快照。
+`spr.unit` 在增样时为 destination，记录实际枚举的目的边。另列剪枝次数、已评分和由下界排除的候选数。 `attempted_with_old` 指被剪侧包含旧叶的目的边数。无约束时上游统计单位为 prune。Release 记录有限数量的代表性提交。Debug 还保留受约束剪接的逐候选记录。见证中的节点编号仅对应移动当时的内存快照。`adaptive` 和 `thorough` 增样时，整树稀疏 SPR 单列在 `spr.sparse_rounds`，不计入上述次数。插入流程与复核命令见 [旧树增样](insertion.md)。
 
 ## 自适应搜索与敏感性分析
 
@@ -103,7 +103,7 @@ ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
 
 交接脚本故意打印换叶等反例的 FAIL 行，脚本检查其返回码后再报告整体结果。原始 `check_quartets` 与 `verify_topology` 均保留原貌。 `audit_score` 重新解码全量 FASTA 并检查二叉树两种候选的逐边结果。 `contract` 还检查两种格式、旧划分来源、合法差值及表间映射。这些程序均不链接产品库。小树测试在测试进程内直接操作候选，用独立的逐列四状态 Sankoff 动态规划和剪叶收缩法计算正确答案。
 
-`output_oracle` 在独立进程中启动用户命令。240 个固定种子各测 refine 与 exact 两次运行，样本数为 3 至 12。核验器从两棵 Newick 重建完整叶集合，用标量四状态 Sankoff 求每个实际换枝后的整树分数。再按旧叶集合求交、消去平凡及重复划分，核对原始及合法差值、真实度数、旧投影分组、保护选择、折叠边映射和同型组。计数中的 `extension_old_moves` 只含实际有新增样本时提交的含旧叶移动。复跑已安装程序可用以下命令。
+`output_oracle` 在独立进程中启动用户命令。240 个固定种子各在 `fast` 与 `adaptive` 下测 refine 和 exact，共 960 次运行，样本数为 3 至 12。核验器从两棵 Newick 重建完整叶集合，用标量四状态 Sankoff 求每个实际换枝后的整树分数。再按旧叶集合求交、消去平凡及重复划分，核对原始及合法差值、真实度数、旧投影分组、保护选择、折叠边映射和同型组。计数中的 `extension_old_moves` 只含实际有新增样本时提交的含旧叶移动。复跑已安装程序可用以下命令。
 
 ```bash
 build/output_oracle "$PWD/stage/bin/🧬MY-Lineage" "$PWD/tmp/oracle"
@@ -131,7 +131,7 @@ build/output_oracle "$PWD/stage/bin/🧬MY-Lineage" "$PWD/tmp/oracle"
 
 ### 用原始 VCF 复算无约束结果
 
-`audit_vcf` 是独立的开发验收器，链接 zlib，按原始列流式计算，逐树核对分数、所有 NNI 差值和折叠划分。它只接收单一 contig、所有记录通过筛选、仅含 GT 的 SNP VCF 和未加旧树约束的运行目录。遇到不支持的记录会明确失败。每列把不同等位编号当作不同状态，单位代价下这与按碱基名称评分等价。记录多等位、缺失、杂合及同型剂量。对多个目录的对照仅需读一次输入。
+`audit_vcf` 是独立的开发验收器，链接 zlib，按原始列流式计算，逐树核对分数、所有 NNI 差值和折叠划分。它只接收单一 contig、所有记录通过筛选、仅含 GT 的 SNP VCF 和未加旧树约束、主树为二叉的运行目录。固定树复核时按 run.json 记录的可降分 NNI 次数独立核对，从头建树时仍要求零次。遇到不支持的记录会明确失败。每列把不同等位编号当作不同状态，单位代价下这与按碱基名称评分等价。记录多等位、缺失、杂合及同型剂量。对多个目录的对照仅需读一次输入。
 
 ```bash
 build/audit_vcf cohort.vcf.gz runs/fast runs/local
@@ -202,8 +202,8 @@ bash tools/package.sh build-release stage-release dist
 (cd dist && sha256sum -c SHA256SUMS)
 check=$(mktemp -d "$TMPDIR/unpack-XXXXXXXX")
 for archive in dist/*.tar.gz; do tar -xzf "$archive" -C "$check"; done
-src="$check/MY-Lineage-0.2.1-source"
-bin="$check/MY-Lineage-0.2.1-linux-x86_64"
+src="$check/MY-Lineage-0.2.4-source"
+bin="$check/MY-Lineage-0.2.4-linux-x86_64"
 build-release/package_check "$src" "$bin"
 "$bin/bin/🧬MY-Lineage" --version
 bash "$src/MY-Lineage-handoff/tests/check.sh" "$bin/bin/🧬MY-Lineage" "$check/runs"
@@ -225,3 +225,10 @@ bash "$src/MY-Lineage-handoff/tests/check.sh" "$check/stage/bin/🧬MY-Lineage" 
 `tools/release-fixtures.sha256` 固定了原始交接清单中 49 个测试文件和 Delphy 归档的路径与摘要。独立检查器内置清单本身的 SHA-256。打包前和解包复验时，额外文件、缺失文件、字节变化和符号链接都会使校验失败。二进制包的三个示例复用同一清单中的摘要。请勿按工作目录现状自动刷新清单。
 
 CTest 的 `package_test` 对私有副本做增删改和符号链接反例测试。`ui_test` 通过 Linux 伪终端测试真彩、无色、ASCII、错误、中断、调整窗口大小和输出提交失败，并核对进度开关不影响双树与三张表。两者不改写交接材料。
+
+
+## 0.2.2 证据复核
+
+参见 [诊断表与判据](evidence.md)。`src/score.cpp` 的 `trace_columns` 复用分块树消息，按需枚举改变 NNI 分差的位。稀疏输出直接写临时目录，不分配边数乘位点数的矩阵。该额外扫描串行进行。每条二叉内边的两组投票净值与正式 NNI 分差交叉检查，逐列步数之和须与全树 MP 相同。`src/evidence.cpp` 按组扫描边区间，冲突组单独汇总稀疏变异和缺失区间。复杂度随分组数和冲突组数增加。发布前回读证据文件校验 SHA-256。
+
+`tests/evidence_test.cpp` 对四叶的全部 625 个模式及随机树用独立 Sankoff 计算逐列步数、交换分差和屏蔽单个观测后的步数。固定树模式允许保留仍可改善的主树，折叠沿用诊断树规则。普通建树模式仍要求合法负差交换为零。

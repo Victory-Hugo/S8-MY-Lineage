@@ -1,5 +1,6 @@
 #include "ui.hpp"
 #include "diagnostics.hpp"
+#include "evidence.hpp"
 #include <nlohmann/json.hpp>
 #include <htslib/hts.h>
 #include <sys/resource.h>
@@ -52,13 +53,13 @@ void verify_file(const fs::path& file,const std::string& expected) {
 std::string number(std::optional<Score> n) { return n ? std::to_string(*n) : "NA"; }
 using Tables=std::map<std::string,std::string>;
 Tables tabulate(const Data& d,const Tree& primary,const Constraint* b,const Scan& scan,
-                const Collapse& collapsed) {
+                const Collapse& collapsed,bool fixed) {
     Canonical a(primary,d),c(collapsed.tree,d);
     std::ostringstream samples,edges,constraints;
     samples<<"id\tinput_rank\trole\tcalled\tunknown\thaplotype_group\tqc\tprimary_dfs_rank\tcollapsed_dfs_rank\n";
     for (int i=0;i<d.n();++i) {
         auto& s=d.samples[i];
-        samples<<s.id<<'\t'<<i+1<<'\t'<<(!b?"de_novo":b->rank[i]?"old":"new")
+        samples<<s.id<<'\t'<<i+1<<'\t'<<(fixed?"audit":!b?"de_novo":b->rank[i]?"old":"new")
                <<'\t'<<s.called<<'\t'<<s.unknown<<'\t'<<s.group<<"\tpass\t"
                <<a.rank[i]<<'\t'<<c.rank[i]<<'\n';
     }
@@ -83,12 +84,16 @@ Tables tabulate(const Data& d,const Tree& primary,const Constraint* b,const Scan
         if (e.group>=0) groups.at(e.group).push_back(i);
     }
     constraints<<"backbone_id\told_lo\told_hi\tprimary_count\tretained_count\trepresentative_ids"
-                 "\tforced\ttie_count\tconflict_count\tworst_gap\tretained_ids\n";
+                 "\tforced\ttie_count\tconflict_count\tworst_gap\tretained_ids\tnew_inside\tnew_outside\n";
     for (int i=0;i<int(groups.size());++i) {
         auto [lo,hi]=b->bounds[i];
         std::optional<Score> worst;
         int keep=0,forced=0,ties=0,conflict=0;
         std::string ids,kept_ids;
+        // New tips on either side of the split. Counts between two retained
+        // edges of the same split belong to neither side.
+        const int fresh=d.n()-b->m;
+        int inside=fresh,outside=fresh;
         for (int j:groups[i]) {
             auto& decision=collapsed.decisions[j];
             auto g=scan.edges[j].gap();
@@ -99,6 +104,12 @@ Tables tabulate(const Data& d,const Tree& primary,const Constraint* b,const Scan
             forced+=decision.protect;
             ids+=(ids.empty()?"":",")+label('E',j);
             if (decision.retained) {
+                const int v=scan.edges[j].v;
+                const int size=a.hi[v]-a.lo[v]+1,at=a.rank[b->anchor];
+                const bool flipped=at>=a.lo[v] && at<=a.hi[v];
+                const int within=(flipped?d.n()-size:size)-(hi-lo+1);
+                inside=std::min(inside,within);
+                outside=std::min(outside,fresh-within);
                 ++keep;
                 kept_ids+=(kept_ids.empty()?"":",")+label('E',j);
             }
@@ -106,7 +117,7 @@ Tables tabulate(const Data& d,const Tree& primary,const Constraint* b,const Scan
         if (!keep || forced>1) throw Error(4,"invalid protection for "+label('B',i));
         constraints<<label('B',i)<<'\t'<<lo<<'\t'<<hi<<'\t'<<groups[i].size()<<'\t'<<keep
                    <<'\t'<<ids<<'\t'<<forced<<'\t'<<ties<<'\t'<<conflict<<'\t'<<number(worst)
-                   <<'\t'<<kept_ids<<'\n';
+                   <<'\t'<<kept_ids<<'\t'<<inside<<'\t'<<outside<<'\n';
     }
     return {{"samples.tsv",samples.str()},{"edges.tsv",edges.str()},{"constraints.tsv",constraints.str()}};
 }
@@ -162,6 +173,19 @@ Json metadata(const Options& o,const Data& d,const Constraint* b,const std::stri
             {"nni_s",t.nni},{"refinement_s",r.seconds},{"collapse_s",t.collapse},{"verify_s",t.verify},{"write_s",t.write},
             {"total_s",total},{"overlap","through_spr_s and total_s are cumulative"}}}
     };
+    if (!s.insertion.candidates.empty()) {
+        const auto& in=s.insertion;
+        auto& out=info["insertion"]={{"chosen",in.chosen},{"threshold_scale",in.scale},{"placed",in.placed},
+            {"tied",in.tied},{"stopped_early",in.cutoffs},{"evaluated_arcs",in.visited}};
+        for (const auto& [name,value]:in.candidates) out["candidates"].push_back({{"name",name},{"mp",value}});
+    }
+    if (!s.sparse.empty()) {
+        auto& rounds=info["spr"]["sparse_rounds"]=Json::array();
+        for (const auto& r:s.sparse)
+            rounds.push_back({{"before",r.before},{"after",r.after},{"attempts",r.attempts},
+                {"attempts_with_old",r.attempts_with_old},{"accepted",r.accepted},{"accepted_with_old",r.accepted_with_old},
+                {"passes",r.sweeps},{"evaluated_arcs",r.visited},{"converged",r.converged},{"seconds",r.seconds}});
+    }
     const auto& ps=r.plateau;
     info["search"]["plateau"]={{"sweeps",ps.sweeps},{"cuts",ps.cuts},{"ties",ps.ties},
         {"uphill",ps.uphill},{"improvements",ps.improvements},{"gain",ps.gain},
@@ -200,6 +224,20 @@ Json metadata(const Options& o,const Data& d,const Constraint* b,const std::stri
         top["primary_lost"]=primary.lost; top["primary_added"]=primary.added;
         top["collapsed_lost"]=small.lost; top["collapsed_added"]=small.added;
         top["projection_ok"]=true;
+        // Why each required split is shown in the collapsed tree. The best
+        // gap among its representatives decides.
+        std::vector<std::optional<Score>> best(b->bounds.size());
+        std::vector<char> forced(b->bounds.size());
+        for (std::size_t i=0;i<f.edges.size();++i) {
+            const auto& e=f.edges[i];
+            if (e.group<0) continue;
+            forced[e.group]|=c.decisions[i].protect;
+            if (auto g=e.gap(); g && (!best[e.group] || *g>*best[e.group])) best[e.group]=g;
+        }
+        int supported=0,tied=0,conflicting=0,untested=0;
+        for (auto g:best) ++(!g?untested:*g>0?supported:*g?conflicting:tied);
+        top["required_support"]={{"supported",supported},{"tied",tied},{"conflicting",conflicting},{"untested",untested},
+            {"kept_by_constraint_only",std::count(forced.begin(),forced.end(),1)}};
     }
     struct rusage usage{};
     if (::getrusage(RUSAGE_SELF,&usage)!=0) throw Error(5,"cannot query peak RSS");
@@ -209,12 +247,18 @@ Json metadata(const Options& o,const Data& d,const Constraint* b,const std::stri
 } // namespace
 
 void run(const Options& o) {
+    const bool fixed=!o.audit_tree.empty();
+    const bool evidence=o.evidence || fixed || !o.groups.empty();
+    if (fixed && (!o.backbone.empty() || o.exact || o.diagnostics || o.mode!=SearchMode::fast ||
+                  o.seed!=Options{}.seed))
+        throw Error(2,"audit tree cannot be combined with backbone or search settings");
     auto start=Clock::now();
     Staging stage(o.output);
     ui::Console console(o);
     auto* progress=console.observer();
     Timings times;
     auto d=read_data(o.input,progress);
+    auto group_set=detail::prepare_groups(o.groups,d);
     int outgroup=-1;
     if (o.outgroup) {
         auto it=d.by_id.find(*o.outgroup);
@@ -235,19 +279,41 @@ void run(const Options& o) {
     console.input(d,b?b->m:0);
     if (auto skipped=d.sites_read-std::int64_t(d.sites.size());skipped>0)
         console.info("Skipped "+std::to_string(skipped)+" records (see run.json)");
-    auto s=b ? constrained(d,*b,o.seed,o.threads,progress) : de_novo(d,o.seed,o.threads,progress);
-    times.until_spr=elapsed(start);
-    if (b && b->m==3) s.notes.push_back("Three old leaves imply no nontrivial unrooted split.");
-    if (constant_offset(d)==lower_bound(d)) s.notes.push_back("No parsimony-informative columns.");
-    for (auto& msg:s.notes) console.warn(msg);
-    console.scores(s);
+    Search s;
+    Nni n;
+    Refinement r;
     auto begin=Clock::now();
-    auto n=optimize(s.tree,d,b,o.threads,progress);
-    if (n.final.total>s.post_spr || s.post_spr>s.pre_spr || s.pre_spr>s.initial ||
-        n.final.total<lower_bound(d) || n.final.negative(true)) throw Error(4,"invalid MP trajectory");
-    if (b) b->check(s.tree,"final NNI");
-    times.nni=elapsed(begin);
-    auto r=refine(s.tree,n,d,b,o.mode,o.seed,o.threads,o.diagnostics,progress);
+    std::string tree_hash;
+    if (fixed) {
+        tree_hash=sha256_file(o.audit_tree);
+        s.tree=read_tree(o.audit_tree,d);
+        if (sha256_file(o.audit_tree)!=tree_hash) throw Error(5,"audit tree changed while reading");
+        if (s.tree.validate(false)!=d.n()) throw Error(3,"audit tree must include every sample");
+        console.info("Evaluating supplied topology without tree search");
+        n.final=examine(s.tree,d,nullptr,o.threads,progress,1);
+        n.passes=1;
+        times.nni=elapsed(begin);
+        r.baseline=r.best=n.final.total;
+        r.bound=lower_bound(d);
+        r.reason=s.spr.stop_reason="audit_only";
+    } else {
+        const auto placement=o.mode==SearchMode::fast ? Placement::legacy : Placement::wide;
+        if (b && b->m<d.n() && o.mode==SearchMode::fast)
+            console.info("Fast mode keeps the 0.1.0 insertion search. Use --search adaptive for new samples.");
+        s=b ? constrained(d,*b,o.seed,o.threads,progress,placement) : de_novo(d,o.seed,o.threads,progress);
+        times.until_spr=elapsed(start);
+        if (b && b->m==3) s.notes.push_back("Three old leaves imply no nontrivial unrooted split.");
+        if (constant_offset(d)==lower_bound(d)) s.notes.push_back("No parsimony-informative columns.");
+        for (auto& msg:s.notes) console.warn(msg);
+        console.scores(s);
+        begin=Clock::now();
+        n=optimize(s.tree,d,b,o.threads,progress);
+        if (n.final.total>s.post_spr || s.post_spr>s.pre_spr || s.pre_spr>s.initial ||
+            n.final.total<lower_bound(d) || n.final.negative(true)) throw Error(4,"invalid MP trajectory");
+        if (b) b->check(s.tree,"final NNI");
+        times.nni=elapsed(begin);
+        r=refine(s.tree,n,d,b,o.mode,o.seed,o.threads,o.diagnostics,progress);
+    }
     if (progress) progress->finish(Phase::nni,n.passes);
     if (o.mode!=SearchMode::fast || o.diagnostics)
         console.info(std::string("Search ")+mode_name(o.mode)+", regions="+std::to_string(r.regions.size())+
@@ -255,17 +321,21 @@ void run(const Options& o) {
                      ", gain="+std::to_string(r.baseline-r.best)+", alternatives="+std::to_string(r.alternatives.size()));
     if (r.dropped) console.warn("Diagnostic detail limit reached. See run.json for omitted count.");
     begin=Clock::now();
-    auto c=collapse(s.tree,d,b,n.final,progress);
+    auto c=fixed?diagnostic_collapse(s.tree,d,b,n.final):collapse(s.tree,d,b,n.final,progress);
     times.collapse=elapsed(begin);
     begin=Clock::now();
     int files=o.diagnostics ? 9+2*int(r.alternatives.size()):6;
+    if (evidence) {
+        files+=o.groups.empty()?5:9;
+        console.info("Tracing branch and site evidence");
+    }
     if (progress) progress->begin(Phase::write,files);
     write(stage.path/"primary.nwk",newick(s.tree,d,outgroup));
     if (progress) progress->update(1);
     write(stage.path/"collapsed.nwk",newick(c.tree,d,outgroup));
     int written=2;
     if (progress) progress->update(written);
-    for (auto& [name,text]:tabulate(d,s.tree,b,n.final,c)) {
+    for (auto& [name,text]:tabulate(d,s.tree,b,n.final,c,fixed)) {
         write(stage.path/name,text);
         if (progress) progress->update(++written);
     }
@@ -277,6 +347,16 @@ void run(const Options& o) {
             write(stage.path/name,text);
             if (progress) progress->update(++written);
         }
+    }
+    std::optional<detail::EvidenceSummary> audit;
+    std::map<std::string,std::string> evidence_hashes;
+    if (evidence) {
+        audit=detail::write_evidence(stage.path/"evidence",group_set,d,s.tree,n.final,c);
+        for (const auto& entry:fs::directory_iterator(stage.path/"evidence")) {
+            evidence_hashes.emplace(entry.path().filename().string(),sha256_file(entry.path()));
+            if (progress) progress->update(++written);
+        }
+        if (evidence_hashes.size()!=(o.groups.empty()?5u:9u)) throw Error(4,"unexpected evidence file count");
     }
     times.write=elapsed(begin);
     begin=Clock::now();
@@ -291,11 +371,15 @@ void run(const Options& o) {
         int verified=2;
         if (progress) progress->update(verified);
         auto fresh=examine(a,d,b,o.threads);
-        if (fresh.total!=n.final.total || fresh.negative(true)) throw Error(4,"invalid final score");
-        auto recompressed=collapse(a,d,b,fresh);
+        if (fresh.total!=n.final.total || fresh.negative(true)!=n.final.negative(true)) throw Error(4,"invalid final score");
+        auto recompressed=fixed?diagnostic_collapse(a,d,b,fresh):collapse(a,d,b,fresh);
         if (newick(recompressed.tree,d)!=newick(small,d)) throw Error(4,"collapse mismatch");
-        for (auto& [name,text]:tabulate(d,a,b,fresh,recompressed)) {
+        for (auto& [name,text]:tabulate(d,a,b,fresh,recompressed,fixed)) {
             verify_file(stage.path/name,text);
+            if (progress) progress->update(++verified);
+        }
+        for (const auto& [file,digest]:evidence_hashes) {
+            if (sha256_file(stage.path/"evidence"/file)!=digest) throw Error(4,"evidence changed: "+file);
             if (progress) progress->update(++verified);
         }
         if (extra) {
@@ -311,12 +395,26 @@ void run(const Options& o) {
     }
     times.verify=elapsed(begin);
     auto info=metadata(o,d,b,hash,s,n,c,r,times,elapsed(start));
+    if (fixed) {
+        info["audit_tree_sha256"]=tree_hash;
+        info["seed"]=nullptr;
+        info["search"]["mode"]="audit";
+        info["score"]={{"final",n.final.total}};
+    }
+    if (audit) info["evidence"]={{"sha256",evidence_hashes},{"recurrent_sites",audit->recurrent},{"flagged_samples",audit->flagged},
+        {"branch_site_rows",audit->votes},{"groups",audit->groups},{"conflicting_groups",audit->conflicts},
+        {"groups_sha256",audit->groups?Json(audit->group_hash):Json(nullptr)}};
     auto text=info.dump(2)+"\n";
     write(stage.path/"run.json",text);
     verify_file(stage.path/"run.json",text);
     if (progress) progress->update(files);
     stage.publish();
     if (progress) progress->finish(Phase::write,files);
-    console.done(o,n.final.total,n.final.edges.size(),c.tree.inner_count(),elapsed(start));
+    if (audit) {
+        console.info("Evidence: recurrent sites="+std::to_string(audit->recurrent)+
+                     ", flagged samples="+std::to_string(audit->flagged)+
+                     ", group conflicts="+std::to_string(audit->conflicts));
+    }
+    console.done(o,n.final.total,n.final.edges.size(),c.tree.inner_count(),elapsed(start),n.final.negative(true));
 }
 } // namespace ml

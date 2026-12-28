@@ -36,21 +36,24 @@ int main(int argc,char** argv) try {
         if (key=="-V") key="--version";
         if (key=="-q") key="--quiet";
         if (!seen.insert(key).second) throw Error(2,"repeated option: "+key);
-        if (key=="--help" || key=="--version" || key=="--quiet" || key=="--no-progress" || key=="--diagnostics") {
+        if (key=="--help" || key=="--version" || key=="--quiet" || key=="--no-progress" || key=="--diagnostics" || key=="--evidence") {
             if (eq!=key.npos) throw Error(2,"unexpected value for "+key);
             if (key=="--quiet") opt.quiet=true;
             if (key=="--no-progress") opt.no_progress=true;
+            if (key=="--evidence") opt.evidence=true;
             if (key=="--diagnostics") opt.diagnostics=true;
             continue;
         }
         if (key!="--input" && key!="--out-dir" && key!="--backbone" && key!="--threads" &&
-            key!="--seed" && key!="--outgroup" && key!="--backbone-mode" && key!="--search")
+            key!="--seed" && key!="--outgroup" && key!="--backbone-mode" && key!="--search" && key!="--groups" && key!="--audit-tree")
             throw Error(2,"unknown option: "+key);
         if (eq==key.npos && ++i<argc) value=argv[i];
         // A missing value must not turn the next switch into a filename.
         // Use --option=-value for a literal that resembles a switch.
         if (value.empty() || (eq==key.npos && value.size()>1 && value.front()=='-'))
             throw Error(2,"missing value for "+key);
+        if (key=="--audit-tree") opt.audit_tree=value;
+        if (key=="--groups") opt.groups=value;
         if (key=="--input") opt.input=value;
         if (key=="--out-dir") opt.output=value;
         if (key=="--backbone") opt.backbone=value;
@@ -75,6 +78,9 @@ int main(int argc,char** argv) try {
     if (seen.contains("--version")) { ui::version(); return 0; }
     if (opt.input.empty() || opt.output.empty()) throw Error(2,"need -i INPUT and -o DIRECTORY (see --help)");
     if (seen.contains("--backbone-mode") && opt.backbone.empty()) throw Error(2,"--backbone-mode requires -g");
+    if (!opt.audit_tree.empty() && (!opt.backbone.empty() || seen.contains("--search") ||
+        seen.contains("--seed") || opt.diagnostics))
+        throw Error(2,"--audit-tree cannot be combined with -g, --search, --seed or --diagnostics");
     run(opt);
     return 0;
 } catch (const ml::Error& e) {

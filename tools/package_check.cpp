@@ -45,7 +45,7 @@ std::istringstream verified(const fs::path& file,const char* fingerprint) {
 }
 Manifest source_files(const fs::path& root) {
     auto files=verified(root/"tools/release-files.txt",
-        "a6077086661a09859f9f2b5e9bbe5f1060174e0be3ac30ca1eff457e732b208d");
+        "1e92c02892535561dd23b17246ad110c79977211f308624e4f788ee5a4ef7331");
     auto fixtures=verified(root/"tools/release-fixtures.sha256",
         "e4a7a853047f48d3851ab7defda7d41c2c54350e5f75010251272240bc987df0");
     Manifest expected;
@@ -61,7 +61,7 @@ void check_vendor(const Manifest& vendor) {
     // A single fingerprint covers 1,610 pinned files, including their names.
     std::string listing;
     for(const auto& [name,digest]:vendor) listing+=digest+"  "+name+"\n";
-    if(sha256(listing)!="b845bd12e701eb41aab247af7f2c47337d0139c82e6d6f4bb3fc53324098cd06")
+    if(sha256(listing)!="ff0cd990a4f8745637c1408646f85d0de8efe59fc8489c5b70cdbd2aedcb4bd3")
         throw std::runtime_error("unexpected file, changed contents or missing dependency in third_party");
 }
 void check_tree(const fs::path& root,Manifest expected,Manifest* binary_files) {

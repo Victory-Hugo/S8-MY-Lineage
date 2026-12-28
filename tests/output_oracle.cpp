@@ -48,14 +48,14 @@ void write_text(const fs::path& p,const std::string& s) {
     out<<s;
     out.close();
 }
-void invoke(const fs::path& exe,const fs::path& dir,int seed,bool exact) {
+void invoke(const fs::path& exe,const fs::path& dir,int seed,bool exact,const char* mode) {
     const auto id=to_string(seed);
     pid_t child=fork();
     require(child>=0,"fork failed");
     if (!child) {
         if (chdir(dir.c_str()) || !freopen("product.log","a",stderr)) _exit(126);
         execl(exe.c_str(),exe.c_str(),"-i","case.fa","-g","old.nwk","-o","out","--seed",id.c_str(),
-              "--backbone-mode",exact?"exact":"refine","--outgroup","C",static_cast<char*>(nullptr));
+              "--backbone-mode",exact?"exact":"refine","--search",mode,"--outgroup","C",static_cast<char*>(nullptr));
         _exit(127);
     }
     int status{};
@@ -294,6 +294,7 @@ void verify(const fs::path& dir,const Case& data,bool exact,Totals& totals) {
     require(counts.at("positive")==positive && counts.at("tie")==ties && counts.at("conflict")==conflicts &&
             counts.at("blocked_negative_final")==blocked && counts.at("legal_negative_final")==0,"JSON counts");
     totals.blocked+=blocked; totals.conflicts+=conflicts;
+    std::array<int,3> support{};
     for(int k=0;k<int(groups.size());++k) {
         const auto& members=groups[k];
         const auto& row=constraints[k];
@@ -314,7 +315,22 @@ void verify(const fs::path& dir,const Case& data,bool exact,Totals& totals) {
         expect(row,"retained_count",saved); expect(row,"forced",protect[first]);
         expect(row,"tie_count",tied); expect(row,"conflict_count",conflict);
         expect(row,"worst_gap",gaps[*low]); expect(row,"representative_ids",ids); expect(row,"retained_ids",kept);
+        // New tips on the side of the listed old interval and on the other side.
+        const Mask listed=original.edges[k].mask;
+        int inside=n,outside=n;
+        for(int i:members) if(protect[i] || gaps[i]>0) {
+            Mask near=primary.edges[i].mask;
+            if((near&old)!=listed) near=all&~near;
+            require((near&old)==listed,"side of a backbone split");
+            inside=std::min(inside,std::popcount(near&~old));
+            outside=std::min(outside,std::popcount(all&~near&~old));
+        }
+        expect(row,"new_inside",inside); expect(row,"new_outside",outside);
+        ++support[gaps[*high]>0?0:gaps[*high]==0?1:2];
     }
+    auto& why=top.at("required_support");
+    require(why.at("supported")==support[0] && why.at("tied")==support[1] && why.at("conflicting")==support[2] &&
+            why.at("untested")==0 && why.at("kept_by_constraint_only")==support[1]+support[2],"support summary");
     Splits expected;
     for(int i=0;i<int(edges.size());++i) {
         Mask mask=primary.edges[i].mask;
@@ -336,8 +352,8 @@ int main(int argc,char** argv) try {
     const auto exe=fs::absolute(argv[1]);
     for(int seed=54170;seed<54410;++seed) {
         Case data(root,seed);
-        for(bool exact:{false,true}) try {
-            invoke(exe,root,seed,exact);
+        for(const char* mode:{"fast","adaptive"}) for(bool exact:{false,true}) try {
+            invoke(exe,root,seed,exact,mode);
             verify(root/"out",data,exact,t);
             fs::remove_all(root/"out");
         } catch(const std::exception& e) {
@@ -345,7 +361,7 @@ int main(int argc,char** argv) try {
                                      e.what()+" (see "+root.string()+")");
         }
     }
-    require(t.runs==480 && t.high && t.blocked && t.conflicts && t.forced && t.chains &&
+    require(t.runs==960 && t.high && t.blocked && t.conflicts && t.forced && t.chains &&
             t.moved && t.moved_exact && t.multi_with_new,"insufficient coverage");
     std::cout<<"PASS independent output oracle seeds=240 runs="<<t.runs<<" binary_alternatives="<<t.binary
              <<" high_alternatives="<<t.high<<" blocked_negatives="<<t.blocked

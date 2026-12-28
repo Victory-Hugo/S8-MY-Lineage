@@ -48,6 +48,6 @@ public:
     void input(const Data&, int old) const;
     void scores(const Search&) const;
     void warn(std::string_view message) const;
-    void done(const Options&,Score final,int splits,int retained,double seconds) const;
+    void done(const Options&,Score final,int splits,int retained,double seconds,Score negative=0) const;
 };
 } // namespace ml::ui

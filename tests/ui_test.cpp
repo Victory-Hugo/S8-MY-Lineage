@@ -270,6 +270,10 @@ void commands() {
         need(log.err.find(prefix)!=Text::npos && log.err.find(prefix)==log.err.rfind(prefix),
              "more or less than one plain row for "+prefix);
     }
+    auto evidence=capture({"-i",fa,"-o","evidence","--evidence"},Mode::mono);
+    need(evidence.code==0 && evidence.err.find("Tracing branch")<evidence.err.find("7/7 WRITE") &&
+         evidence.err.rfind("7/7 WRITE")<evidence.err.find("Evidence: recurrent") &&
+         has(evidence.err,"Evidence: recurrent"),"evidence messages overprinted live progress");
     auto summary=capture({"-i",fa,"-o","summary","--no-progress"});
     need(summary.code==0 && has(summary.err,"INFO") && has(summary.err,"DONE") &&
          !has(summary.err,"1/7 READ") && !has(summary.err,"\r"),"summary only");

@@ -8,6 +8,7 @@
 #include <memory>
 #include <queue>
 #include <random>
+#include <set>
 #include <stdexcept>
 
 namespace delphy {
@@ -226,20 +227,25 @@ class Utree_builder {
       num_old_ = tips_added_;
       assert_utree_integrity(tree_, true, &active_);
       assert_utree_matches_tip_descs(tree_, tip_descs_, true, &active_);
-      old_through_.resize(tree_.arcs.size());
-      for (auto [a, direction] : annotated_arc_euler_tour(tree_, tree_.focus)) {
-        if (direction != Arc_direction::leaving) { continue; }
-        auto v = tree_.origin(a);
-        int below = (v < tree_.num_tips);
-        for (auto b : tree_.nodes[v].arcs) {
-          if (b != k_no_arc && b != a) { below += old_through_[b]; }
-        }
-        old_through_[tree_.mate(a)] = below;
-        old_through_[a] = num_old_ - below;
-      }
+      count_old(active_);
     }
     L_ = static_cast<int>(std::ssize(tree_.ref_sequence));
     sqrt_6L_ = std::sqrt(6.0 * L_);
+  }
+
+  // MY-Lineage. Number of old tips reached through each directed arc.
+  auto count_old(const std::vector<bool>& old) -> void {
+    old_through_.assign(tree_.arcs.size(), 0);
+    for (auto [a, direction] : annotated_arc_euler_tour(tree_, tree_.focus)) {
+      if (direction != Arc_direction::leaving) { continue; }
+      auto v = tree_.origin(a);
+      int below = v < tree_.num_tips && old[v];
+      for (auto b : tree_.nodes[v].arcs) {
+        if (b != k_no_arc && b != a) { below += old_through_[b]; }
+      }
+      old_through_[tree_.mate(a)] = below;
+      old_through_[a] = num_old_ - below;
+    }
   }
 
   auto alloc_inner_node() -> Node_index {
@@ -263,7 +269,7 @@ class Utree_builder {
     } else {
       update_globally_missing_sites(X);
       init_fitch_X_for_tip(X);
-      auto [best_arc, best_cost] = find_best_attachment_arc();
+      auto [best_arc, best_cost] = options_ ? place_with_options(X) : find_best_attachment_arc();
       if (best_arc == k_no_arc) {
         attach_tip_directly_to_isolated_focus(X);
       } else {
@@ -607,6 +613,125 @@ class Utree_builder {
     return {best_arcs_[idx], best_cost};
   }
 
+  // MY-Lineage. Same costs as find_best_attachment_arc, without moving the focus.
+  // visit_wide evaluates an arc whose origin has the given mismatch count and
+  // queues it if its far side may be entered. previous_[a] is the arc from which
+  // a was reached, so the path from the starting edge can be recovered.
+  struct Wide_search {
+    int best_cost = 0;
+    int threshold = 0;
+    bool exhaustive = false;
+    double scale = 1.0;
+    bool cutoff = false;
+    std::int64_t visited = 0;
+  };
+  auto scaled_threshold(double scale, int cost) -> int {
+    return static_cast<int>(std::min<double>(L_, scale * pruning_threshold(cost)));
+  }
+  auto visit_wide(Wide_search& q, int at_source, Arc_index a, Arc_index from, bool enter) -> void {
+    int saves = 0, losses = 0;
+    for (const auto& [s, d] : tree_.arcs[a].deltas) {
+      auto mask = query_masks_[s];
+      bool left = mask & to_seq_letter(d.from);
+      bool right = mask & to_seq_letter(d.to);
+      saves += !left && right;
+      losses += left && !right;
+    }
+    int cost = at_source - saves;
+    endpoint_mismatches_[a] = cost + losses;
+    previous_[a] = from;
+    ++q.visited;
+    if (cost < q.best_cost) {
+      q.best_cost = cost;
+      q.threshold = scaled_threshold(q.scale, cost);
+      best_arcs_.clear();
+    }
+    if (cost == q.best_cost) { best_arcs_.push_back(a); }
+    if (enter && tree_.target(a) >= tree_.num_tips) {
+      pq_.push_back({cost, a});
+      if (not q.exhaustive) { std::push_heap(pq_.begin(), pq_.end(), pq_cmp); }
+    }
+  }
+  template<typename Enter>
+  auto run_wide(Wide_search& q, Enter may_enter) -> void {
+    while (not pq_.empty()) {
+      // No edge can cost less than zero. Another may tie, but a complete tie
+      // list is not worth a full traversal for every duplicated sequence.
+      if (q.exhaustive && q.best_cost == 0) { break; }
+      if (not q.exhaustive) { std::pop_heap(pq_.begin(), pq_.end(), pq_cmp); }
+      auto [priority, arc] = pq_.back();
+      if (not q.exhaustive && priority - q.best_cost > q.threshold) {
+        q.cutoff = true;
+        break;
+      }
+      pq_.pop_back();
+      for (auto a : tree_.nodes[tree_.target(arc)].arcs) {
+        if (a != k_no_arc && a != tree_.mate(arc)) {
+          visit_wide(q, endpoint_mismatches_[arc], a, arc, may_enter(a));
+        }
+      }
+    }
+  }
+  // Search from the current focus with no restriction on the destination.
+  auto search_from_focus(double scale, bool exhaustive) -> Wide_search {
+    previous_.resize(tree_.arcs.size());
+    prepare_query_masks();
+    Wide_search q;
+    q.best_cost = n_mismatches_;
+    q.scale = scale;
+    q.exhaustive = exhaustive;
+    q.threshold = scaled_threshold(scale, q.best_cost);
+    best_arcs_.clear();
+    pq_.clear();
+    for (auto a : tree_.nodes[tree_.focus].arcs) {
+      if (a != k_no_arc) { visit_wide(q, n_mismatches_, a, k_no_arc, true); }
+    }
+    run_wide(q, [](Arc_index) { return true; });
+    reset_query_masks();
+    return q;
+  }
+  auto place_with_options(int X) -> std::pair<Arc_index, int> {
+    Placement out;
+    out.tip = X;
+    out.start = tree_.focus;
+    // The bounded search is cheap. If it already finds a zero-cost edge, or
+    // empties its queue, there is nothing left for the full traversal.
+    auto q = search_from_focus(options_->threshold_scale, false);
+    out.start_cost = q.best_cost;
+    out.visited = q.visited;
+    out.cutoff = q.cutoff;
+    if (options_->exhaustive && q.cutoff && q.best_cost > 0) {
+      q = search_from_focus(1.0, true);
+      out.visited += q.visited;
+      out.cutoff = false;
+    }
+    if (best_arcs_.empty()) { return {k_no_arc, q.best_cost}; }
+    out.cost = q.best_cost;
+    out.ties = static_cast<int>(std::ssize(best_arcs_));
+    auto chosen = k_no_arc;
+    if (not options_->groups.empty() && options_->groups[X] > 0) {
+      auto same = std::vector<Arc_index>{};
+      for (auto a : best_arcs_) {
+        for (auto v : {tree_.origin(a), tree_.target(a)}) {
+          if (v < tree_.num_tips && options_->groups[v] == options_->groups[X]) { same.push_back(a); }
+        }
+      }
+      if (not same.empty()) {
+        chosen = same[absl::Uniform<int>(bitgen_, 0, static_cast<int>(same.size()))];
+      }
+    }
+    if (chosen == k_no_arc) {
+      chosen = best_arcs_[absl::Uniform<int>(bitgen_, 0, static_cast<int>(best_arcs_.size()))];
+    }
+    out.u = tree_.origin(chosen);
+    out.v = tree_.target(chosen);
+    if (options_->sample > 0 && queries_++ % options_->sample == 0) {
+      out.full_cost = q.best_cost > 0 ? search_from_focus(1.0, true).best_cost : 0;
+    }
+    if (options_->observer) { options_->observer(tree_, out); }
+    return {chosen, q.best_cost};
+  }
+
   // Attach tip X with a direct edge from the current focus (no edge splitting).
   // Used when the focus is an isolated node (degree 0), i.e., the second tip being added.
   // For a tip, fitch_X_.resolved_deltas_ holds the focus->X deltas.
@@ -864,6 +989,9 @@ class Utree_builder {
   std::vector<Site_index> query_touched_;
   std::vector<int> endpoint_mismatches_; // Queue payload indexed by the directed arc
   bool replay_maps_ = false;
+  const Placement_options* options_ = nullptr;
+  std::int64_t queries_ = 0;
+  std::vector<Arc_index> previous_;      // wide search only: arc from which each arc was reached
 
   // Scratch state for pick_random_node_in_component.
   int component_abort_threshold_ = 0;
@@ -875,8 +1003,10 @@ auto extend_partial_tree(
     Utree starter, const std::vector<Tip_desc>& tip_descs,
     const std::vector<std::pair<Node_index, Node_index>>& order,
     absl::BitGenRef bitgen,
-    const std::function<void(int,int)>& progress_hook) -> Utree {
+    const std::function<void(int,int)>& progress_hook,
+    const Placement_options* options) -> Utree {
   auto builder = Utree_builder{std::move(starter), tip_descs, bitgen};
+  builder.options_ = options;
   // MY-Lineage reports only completed insertions, excluding existing old leaves.
   int completed=0;
   for (auto [tip, hint] : order) {
@@ -1236,6 +1366,277 @@ auto spr_refine(
     if (consecutive_non_improvements >= N) { report.plateau = true; break; }
   }
 
+  tree = builder.finish();
+  return report;
+}
+
+// MY-Lineage. Old-tip counts and required-split flags are kept current for every
+// arc, so the legality of crossing an edge is decided locally.
+auto spr_refine_backbone(
+    Utree& tree, const std::vector<Tip_desc>& tip_descs, const Backbone& backbone,
+    absl::BitGenRef bitgen, std::int64_t max_attempts, double threshold_scale,
+    const std::function<void(std::int64_t,std::int64_t)>& progress_hook)
+    -> Backbone_spr_report {
+  Backbone_spr_report report;
+  auto N = tree.num_tips;
+  if (N <= 3) { report.converged = true; return report; }
+
+  auto builder = Utree_builder{std::move(tree), tip_descs, bitgen};
+  auto& t = builder.tree_;
+  const auto m = static_cast<int>(std::count(backbone.old.begin(), backbone.old.end(), true));
+  builder.num_old_ = m;
+  builder.count_old(backbone.old);
+  auto& through = builder.old_through_;
+  auto required = backbone.required;
+  required.resize(t.arcs.size() / 2);
+  builder.previous_.resize(t.arcs.size());
+  auto cur_deltas = t.count_deltas();
+
+  // k old tips lie beyond arc a. Its reverse sees the others.
+  auto label = [&](Arc_index a, int k, bool flag) {
+    through[a] = k;
+    through[t.mate(a)] = m - k;
+    required[a / 2] = flag;
+  };
+  auto others = [&](Node_index node, Node_index except) {
+    auto out = std::array<Arc_index, 2>{k_no_arc, k_no_arc};
+    auto i = 0;
+    for (auto a : t.nodes[node].arcs) {
+      if (a != k_no_arc && t.target(a) != except) { out.at(i++) = a; }
+    }
+    CHECK_EQ(i, 2);
+    return out;
+  };
+
+  // Debug only: spell out the old split of every edge and compare with the flags.
+  const bool audit = estd::is_debug_enabled && N <= 64;
+  auto old_splits = [&]() {
+    auto masks = std::vector<std::uint64_t>(t.arcs.size());
+    const auto full = [&] {
+      auto all = std::uint64_t{0};
+      for (auto i = 0; i < N; ++i) { if (backbone.old[i]) { all |= std::uint64_t{1} << i; } }
+      return all;
+    }();
+    for (auto [a, direction] : annotated_arc_euler_tour(t, t.focus)) {
+      if (direction != Arc_direction::leaving) { continue; }
+      auto v = t.origin(a);
+      auto below = v < N && backbone.old[v] ? std::uint64_t{1} << v : 0;
+      for (auto b : t.nodes[v].arcs) { if (b != k_no_arc && b != a) { below |= masks[b]; } }
+      masks[t.mate(a)] = below;
+      masks[a] = full & ~below;
+    }
+    return masks;
+  };
+  auto needed = std::set<std::uint64_t>{};
+  if (audit) {
+    const auto masks = old_splits();
+    for (auto a : arc_euler_tour(t, t.focus)) { if (required[a / 2]) { needed.insert(masks[a]); } }
+  }
+
+  auto cuts = std::vector<std::pair<Node_index, Node_index>>{};
+  while (report.attempts < max_attempts) {
+    // Attempts since the last improvement in this pass. Each pass has its own
+    // order, so attempts of two passes do not add up to full coverage.
+    auto idle = std::int64_t{0};
+    cuts.clear();
+    for (auto u = N; u < N + t.num_inner_nodes_so_far; ++u) {
+      if (t.degree(u) != 3) { continue; }
+      for (auto a : t.nodes[u].arcs) { cuts.emplace_back(u, t.target(a)); }
+    }
+    std::shuffle(cuts.begin(), cuts.end(), bitgen);
+    const auto total = std::ssize(cuts);
+    for (auto [M, X] : cuts) {
+      if (report.attempts >= max_attempts) { break; }
+      // An earlier move of this pass may have removed the edge.
+      auto arc_MX = t.find_arc(M, X);
+      if (arc_MX == k_no_arc) { continue; }
+      ++report.attempts;
+      ++idle;
+      const auto k = through[arc_MX];
+      const bool flag_x = required[arc_MX / 2];
+      report.attempts_with_old += k > 0;
+
+      const auto [arc_MP, arc_MQ] = others(M, X);
+      const auto P = t.target(arc_MP), Q = t.target(arc_MQ);
+      const auto old_p = through[arc_MP], old_q = through[arc_MQ];
+      const bool flag_p = required[arc_MP / 2], flag_q = required[arc_MQ / 2];
+      auto removed = std::int64_t{t.count_arc_deltas(arc_MX)} + t.count_arc_deltas(arc_MP)
+                   + t.count_arc_deltas(arc_MQ);
+
+      const bool tip = X < N;
+      auto arc_DE = k_no_arc;
+      auto D = k_no_node, E = k_no_node;
+      auto old_d = 0, old_e = 0;
+      auto flag_d = false, flag_e = false;
+      auto arc_PQ = k_no_arc;
+      if (tip) {
+        if (t.focus == X) { t.move_focus_to(M); }
+        t.detach_tip(X);
+        if (t.focus == M) { t.move_focus_to(P); }
+        arc_PQ = t.merge_through(M);
+        t.move_focus_to(t.origin(arc_PQ));
+        builder.init_fitch_X_for_tip(X);
+        builder.strip_missing_deltas(arc_PQ);
+      } else {
+        const auto [arc_XD, arc_XE] = others(X, M);
+        D = t.target(arc_XD);
+        E = t.target(arc_XE);
+        old_d = through[arc_XD];
+        old_e = through[arc_XE];
+        flag_d = required[arc_XD / 2];
+        flag_e = required[arc_XE / 2];
+        removed += t.count_arc_deltas(arc_XD) + t.count_arc_deltas(arc_XE);
+        // Same sequence of steps as in spr_refine.
+        t.move_focus_to(M);
+        builder.init_fitch_X_for_subtree(X);
+        t.remove_edge(M, X);
+        t.nodes[D].arc_to_focus = k_no_arc;
+        t.nodes[X].arc_to_focus = arc_XD;
+        arc_DE = t.merge_through(X);
+        builder.strip_missing_deltas(arc_DE);
+        builder.move_focus_updating_fitch_X(P);
+        arc_PQ = t.merge_through(M);
+        builder.strip_missing_deltas(arc_PQ);
+        removed -= t.count_arc_deltas(arc_DE);
+      }
+      if (t.origin(arc_PQ) != P) { arc_PQ = t.mate(arc_PQ); }
+      const auto arc_QP = t.mate(arc_PQ);
+      builder.move_focus_updating_fitch_X(P);
+      const auto old_cost = removed - t.count_arc_deltas(arc_PQ);
+      // Counts pointing away from the old position exclude X, as required by
+      // the crossing rule. The two sides of this edge do so during the search.
+      through[arc_PQ] = old_q;
+      through[arc_QP] = old_p;
+
+      auto best_arc = arc_PQ;
+      auto best_cost = builder.eval_focal_arc(arc_PQ);
+      if (best_cost >= old_cost && best_cost > 0) {
+        // Can X cross arc a without losing its split? With all remaining old
+        // tips beyond a, the pendant edge of X itself displays that split.
+        // Otherwise a second edge must display it right behind a.
+        auto crossable = [&](Arc_index a, bool flag) {
+          if (k == 0 || not flag || through[a] == m - k) { return true; }
+          for (auto b : t.nodes[t.target(a)].arcs) {
+            if (b != k_no_arc && b != t.mate(a) && through[b] == 0) { return true; }
+          }
+          return false;
+        };
+        auto enter = [&](Arc_index a) { return crossable(a, required[a / 2]); };
+        builder.prepare_query_masks();
+        auto q = Utree_builder::Wide_search{};
+        q.best_cost = best_cost;
+        q.scale = threshold_scale;
+        q.threshold = builder.scaled_threshold(threshold_scale, best_cost);
+        builder.best_arcs_.clear();
+        builder.pq_.clear();
+        builder.visit_wide(q, builder.n_mismatches_, arc_PQ, k_no_arc, crossable(arc_PQ, flag_q));
+        if (crossable(arc_QP, flag_p)) {
+          for (auto a : t.nodes[P].arcs) {
+            if (a != k_no_arc && a != arc_PQ) {
+              builder.visit_wide(q, builder.n_mismatches_, a, arc_QP, enter(a));
+            }
+          }
+        }
+        builder.run_wide(q, enter);
+        builder.reset_query_masks();
+        report.visited += q.visited;
+        if (q.best_cost < best_cost) {
+          best_cost = q.best_cost;
+          best_arc = builder.best_arcs_[absl::Uniform<int>(
+              bitgen, 0, static_cast<int>(builder.best_arcs_.size()))];
+        }
+      }
+
+      const bool moved = best_arc != arc_PQ;
+      const auto far = through[best_arc];
+      const bool flag_far = moved ? static_cast<bool>(required[best_arc / 2]) : flag_q;
+      auto near_flag = flag_p;        // split displayed between the new position and its origin side
+      if (moved && k == 0) {
+        label(arc_PQ, old_q, flag_q);
+        near_flag = flag_far;
+      } else if (moved) {
+        // Crossed arcs in order, from the old position up to the destination.
+        auto path = std::vector<Arc_index>{};
+        for (auto a = builder.previous_[best_arc]; ; a = builder.previous_[a]) {
+          path.push_back(a);
+          if (a == arc_PQ || a == arc_QP) { break; }
+        }
+        std::reverse(path.begin(), path.end());
+        // Each crossed edge gains X on its far side. The merged edge then keeps
+        // the split of the side left behind.
+        const bool via_q = path.front() == arc_PQ;
+        auto rest = via_q ? old_p : old_q;     // old tips passed so far
+        auto last = via_q ? old_q : old_p;
+        near_flag = via_q ? flag_p : flag_q;
+        auto advance = [&](Arc_index a) {
+          const auto v = through[a];
+          if (v == last) { return; }
+          if (v == 0) {
+            near_flag = flag_x;
+          } else {
+            // With no old tip left behind, the new split is that of the sibling
+            // edge. Otherwise it conflicts with the split displayed just before
+            // on this path. All required ones are in the tree, so it is free.
+            auto flag = false;
+            if (rest == 0) {
+              for (auto b : t.nodes[t.origin(a)].arcs) {
+                // The arc back towards X may show the same count. Skip it.
+                if (b != a && b != t.mate(builder.previous_[a])) { flag = required[b / 2]; }
+              }
+            }
+            near_flag = flag;
+          }
+          rest += last - v;
+          last = v;
+        };
+        // Finish reading the old labels before writing new ones.
+        auto updates = std::vector<std::tuple<Arc_index, int, bool>>{};
+        updates.emplace_back(path.front(), last + k, near_flag);
+        for (auto i = std::size_t{1}; i < path.size(); ++i) {
+          advance(path[i]);
+          updates.emplace_back(path[i], through[path[i]] + k, near_flag);
+        }
+        advance(best_arc);
+        for (auto [a, count, flag] : updates) { label(a, count, flag); }
+      }
+      const auto u = t.origin(best_arc), v = t.target(best_arc);
+      builder.move_focus_updating_fitch_X(u);
+      if (tip) {
+        builder.attach_tip_to_focal_arc(X, best_arc, M);
+      } else {
+        builder.attach_subtree_to_focal_arc(X, best_arc, M, arc_DE);
+        label(t.find_arc(X, D), old_d, flag_d);
+        label(t.find_arc(X, E), old_e, flag_e);
+      }
+      label(t.find_arc(M, v), far, flag_far);
+      label(t.find_arc(M, u), m - far - k, near_flag);
+      label(t.find_arc(M, X), k, flag_x);
+
+      const auto change = best_cost - old_cost;
+      cur_deltas += change;
+      if (change < 0) { idle = 0; }
+      report.accepted += moved;
+      report.accepted_with_old += moved && k > 0;
+      if (audit) {
+        assert_utree_integrity(t, true);
+        const auto masks = old_splits();
+        auto shown = std::set<std::uint64_t>{};
+        for (auto a : arc_euler_tour(t, t.focus)) {
+          CHECK_EQ(static_cast<bool>(required[a / 2]), needed.contains(masks[a]))
+              << "k=" << k << " old_p=" << old_p << " old_q=" << old_q << " far=" << far << " m=" << m;
+          if (required[a / 2]) { shown.insert(masks[a]); }
+        }
+        CHECK(shown == needed) << "k=" << k << " old_p=" << old_p << " old_q=" << old_q << " far=" << far;
+        CHECK_EQ(cur_deltas, t.count_deltas());
+        const auto counts = through;
+        builder.count_old(backbone.old);
+        for (auto a : arc_euler_tour(t, t.focus)) { CHECK_EQ(counts[a], through[a]); }
+      }
+      if (progress_hook) { progress_hook(report.attempts, cur_deltas); }
+    }
+    ++report.sweeps;
+    if (idle >= total) { report.converged = true; break; }
+  }
   tree = builder.finish();
   return report;
 }

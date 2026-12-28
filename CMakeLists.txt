@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MY-Lineage VERSION 0.2.1 LANGUAGES CXX)
+project(MY-Lineage VERSION 0.2.4 LANGUAGES CXX)
 set(MY_PROGRAM_NAME "🧬${PROJECT_NAME}")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -53,7 +53,7 @@ add_library(my_lineage_core STATIC
   src/tree.cpp src/constraint.cpp src/score.cpp src/input.cpp src/nni.cpp
   src/regional_graft.cpp src/refinement.cpp src/conflicts.cpp src/carriers.cpp
   src/neighborhood.cpp src/bounded.cpp src/panel.cpp src/regions.cpp
-  src/sensitivity.cpp src/diagnostics.cpp src/collapse.cpp src/delphy.cpp
+  src/sensitivity.cpp src/diagnostics.cpp src/evidence.cpp src/collapse.cpp src/delphy.cpp
   src/extend.cpp src/spr.cpp src/tbr.cpp src/addition.cpp src/output.cpp src/ui.cpp)
 target_include_directories(my_lineage_core PUBLIC include)
 target_include_directories(my_lineage_core SYSTEM
@@ -95,7 +95,7 @@ if(BUILD_TESTING)
     --backbone "${FIXTURES}/tiny/quartet.nwk" --primary "${FIXTURES}/tiny/chain.nwk"
     --collapsed "${FIXTURES}/tiny/keep-one.nwk" --mode exact)
 
-  foreach(name input_test nni_test delphy_test spr_test pipeline_test regional_graft_test selection_test neighborhood_test)
+  foreach(name evidence_test input_test nni_test delphy_test placement_test spr_test pipeline_test regional_graft_test selection_test neighborhood_test)
     add_executable(${name} tests/${name}.cpp)
     target_link_libraries(${name} PRIVATE my_lineage_core)
     add_test(NAME ${name} COMMAND ${name} "${FIXTURES}" "${CMAKE_CURRENT_BINARY_DIR}/test-${name}")
@@ -103,6 +103,8 @@ if(BUILD_TESTING)
 
   add_executable(search_benchmark EXCLUDE_FROM_ALL tests/search_benchmark.cpp)
   target_link_libraries(search_benchmark PRIVATE my_lineage_core)
+  add_executable(insertion_benchmark EXCLUDE_FROM_ALL tests/insertion_benchmark.cpp)
+  target_link_libraries(insertion_benchmark PRIVATE my_lineage_core)
 
   # These programs run independently of my_lineage_core.
   add_executable(cli_test tests/cli_test.cpp)

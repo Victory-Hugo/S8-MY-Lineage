@@ -242,14 +242,14 @@ Console::Console(const Options& o)
     : term(Terminal::detect(STDERR_FILENO)), quiet(o.quiet), show(!quiet && !o.no_progress) {
     if(quiet) return;
     std::string separator=divider(term);
-    std::string mode=o.backbone.empty()?term.text("De novo","从头建树"):
+    std::string mode=!o.audit_tree.empty()?term.text("Audit","复核已有树"):o.backbone.empty()?term.text("De novo","从头建树"):
         o.exact?term.text("Exact","严格增样"):term.text("Refine","约束增样");
     auto heading=term.paint(cyan,MY_PROGRAM_NAME)+" "+term.paint(purple,"v" MY_VERSION)+separator+mode;
     std::string threads=std::to_string(o.threads)+(o.threads==1?" thread":" threads");
     int width=columns(STDERR_FILENO);
     if(width>=60) heading+=separator+threads;
-    if(width>=72) heading+=separator+mode_name(o.mode);
-    if(width>=96) heading+=separator+"seed "+std::to_string(o.seed);
+    if(width>=72 && o.audit_tree.empty()) heading+=separator+mode_name(o.mode);
+    if(width>=96 && o.audit_tree.empty()) heading+=separator+"seed "+std::to_string(o.seed);
     std::cerr<<heading<<'\n';
     info("Input     "+o.input.string());
     if(!o.backbone.empty()) info("Backbone  "+o.backbone.string());
@@ -357,16 +357,16 @@ void Console::scores(const Search& s) const {
                   term.paint("1",grouped(s.pre_spr))+" pre-SPR"+arrow+
                   term.paint("1",grouped(s.post_spr))+" post-SPR");
 }
-void Console::done(const Options& o,Score final,int splits,int retained,double seconds) const {
+void Console::done(const Options& o,Score final,int splits,int retained,double seconds,Score negative) const {
     if(quiet) return;
     if(term.interactive) {
         auto sep=divider(term);
         write_message(term,green,"INFO","Final MP "+term.paint(cyan,grouped(final))+sep+
                       term.paint("1",grouped(retained))+"/"+grouped(splits)+" "+units("splits",splits)+
-                      " kept"+sep+"0 legal NNI gains");
+                      " kept"+sep+grouped(negative)+" legal NNI gains");
     } else {
         info("MP final="+std::to_string(final)+" splits="+std::to_string(splits)+
-             " retained="+std::to_string(retained)+" legal_negative=0");
+             " retained="+std::to_string(retained)+" legal_negative="+std::to_string(negative));
     }
     write_message(term,"1;32","DONE","Output "+term.paint("1",clean(o.output.string()))+
                   term.paint(grey,"  ("+duration(seconds,true)+")"));
@@ -463,6 +463,9 @@ void help() {
     section("Run options","运行选项");
     row("-t, --threads","<N>","Worker limit (default 1)","线程上限，须为正整数");
     row("    --search","<MODE>","fast (default), adaptive, thorough","快速、自适应、深度");
+    row("    --audit-tree","<FILE>","Score a fixed tree with evidence","复核已有树，不搜索");
+    row("    --evidence","","Trace SNPs and flag outliers","追踪位点和分支证据，筛查异常样本");
+    row("    --groups","TSV","Compare groups (implies evidence)","对照分组，自动输出证据");
     row("    --diagnostics","","Report signals and alternatives","输出诊断和备选树");
     row("    --seed","<N>","uint32 (default 20261226)","随机种子");
     row("    --no-progress","","Hide progress, keep summary","只隐藏进度条");

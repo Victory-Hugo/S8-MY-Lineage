@@ -99,8 +99,8 @@ public:
                 auto id=name();
                 if (id.empty()) fail("empty leaf name");
                 auto where=data.by_id.find(id);
-                if (where==data.by_id.end()) fail("backbone leaf absent from input: "+id,3);
-                if (t.active(where->second)) fail("duplicate backbone leaf: "+id,3);
+                if (where==data.by_id.end()) fail("tree leaf absent from input: "+id,3);
+                if (t.active(where->second)) fail("duplicate tree leaf: "+id,3);
                 t.link(stack.back(),where->second);
                 ++leaves;
                 subtree=false;
@@ -122,7 +122,7 @@ public:
                 suffix();
             } else fail("expected ',' or ')'");
         }
-        if (leaves<3) fail("need at least three backbone leaves");
+        if (leaves<3) fail("need at least three tree leaves");
         if (t.adj[root].size()==2) {
             int a=t.adj[root][0], b=t.adj[root][1];
             t.cut(root,a); t.cut(root,b); t.link(a,b);

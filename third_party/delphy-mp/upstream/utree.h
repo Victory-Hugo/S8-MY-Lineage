@@ -1,6 +1,7 @@
 // Broad Institute Delphy (revision in REVISION), MIT, see LICENSE.
 // MY-Lineage: active-subtree import, SPR reporting, 64-bit path/score totals
-// and deterministic mutation order when splitting an edge.
+// and deterministic mutation order when splitting an edge. Exhaustive placement,
+// placement observer and split-preserving SPR for trees with a fixed backbone.
 #ifndef DELPHY_UTREE_H_
 #define DELPHY_UTREE_H_
 
@@ -244,14 +245,42 @@ auto build_guide_tree(
     const std::function<void(int,int)>& progress_hook = [](int,int){})
     -> Utree;
 
+// MY-Lineage. One completed placement query, reported before the edge is split.
+struct Placement {
+  Node_index tip = k_no_node;
+  Node_index start = k_no_node;       // focus from which the search began
+  Node_index u = k_no_node, v = k_no_node;   // chosen edge
+  int cost = 0;                       // new mutations for the current ancestral states
+  int start_cost = 0;                 // best cost of the bounded search
+  int full_cost = -1;                 // sampled queries only: best cost over all edges
+  int ties = 0;                       // directed arcs sharing the best cost
+  std::int64_t visited = 0;           // evaluated arcs, both passes
+  bool cutoff = false;                // stopped by the threshold with arcs left in the queue
+};
+struct Placement_options {
+  // Multiplies the upstream stopping threshold of the bounded search.
+  double threshold_scale = 1.0;
+  // Evaluate every edge of the current tree unless a zero-cost edge is found first.
+  bool exhaustive = false;
+  // Tips with equal positive labels carry identical observations. Among tied edges
+  // prefer the pendant edge of such a tip. Empty: no preference.
+  std::vector<int> groups;
+  std::function<void(const Utree&, const Placement&)> observer;
+  // With a positive value every sample-th query also runs an unlimited search
+  // to fill full_cost. It does not affect the chosen edge.
+  int sample = 0;
+};
+
 // MY-Lineage. The starter has all final tip slots, a connected subset of tips,
 // and Fitch/Sankoff-derived mutations restored in both directions. Add only
 // inactive tips. Each order entry supplies (new tip, optional active focus hint).
+// Without options the search and its random draws match the upstream heuristic.
 auto extend_partial_tree(
     Utree starter, const std::vector<Tip_desc>& tip_descs,
     const std::vector<std::pair<Node_index, Node_index>>& order,
     absl::BitGenRef bitgen,
-    const std::function<void(int,int)>& progress_hook = {}) -> Utree;
+    const std::function<void(int,int)>& progress_hook = {},
+    const Placement_options* options = nullptr) -> Utree;
 
 // Traverse the guide tree in nearest-first order, calling `callback(tip, closest_prev_tip)`
 // for each tip.  `closest_prev_tip` is the nearest already-added tip in the guide tree
@@ -283,6 +312,29 @@ auto spr_refine(
     absl::BitGenRef bitgen,
     const std::function<void(std::int64_t,std::int64_t,std::int64_t)>& progress_hook = {})
     -> Spr_report;
+
+// MY-Lineage. Splits among the old tips that every rearrangement must keep.
+struct Backbone {
+  std::vector<bool> old;        // per tip
+  std::vector<bool> required;   // per arc pair (arc / 2): the edge displays a required old split
+};
+struct Backbone_spr_report {
+  std::int64_t attempts = 0, attempts_with_old = 0;
+  std::int64_t accepted = 0, accepted_with_old = 0;   // moved to another edge, strictly fewer mutations
+  std::int64_t sweeps = 0;      // passes over all directed edges
+  std::int64_t visited = 0;     // evaluated arcs
+  bool converged = false;       // the last pass tried every directed edge without improvement
+};
+
+// Split-preserving SPR. Visit every directed edge in random order. A component
+// without old tips may go anywhere. One with old tips only crosses edges whose
+// old split is free or is also displayed by the next edge on the path.
+// Stop when a whole pass brings no improvement, or at max_attempts.
+auto spr_refine_backbone(
+    Utree& tree, const std::vector<Tip_desc>& tip_descs, const Backbone& backbone,
+    absl::BitGenRef bitgen, std::int64_t max_attempts, double threshold_scale = 1.0,
+    const std::function<void(std::int64_t,std::int64_t)>& progress_hook = {})
+    -> Backbone_spr_report;
 
 enum class Rooting_method { regression, midpoint };
 
