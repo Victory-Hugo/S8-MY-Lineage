@@ -1,0 +1,187 @@
+--- optimized/utree.cpp
++++ before/utree.cpp
+@@ -1,11 +1,9 @@
+ // Broad Institute Delphy (revision in REVISION), MIT, see LICENSE.
+ // MY-Lineage: active tips, old-component counts, partial-tree checks and
+-// extension, 64-bit aggregate costs, safe single-column threshold, SPR report,
+-// and endpoint mismatch propagation for the attachment queue.
++// extension, 64-bit aggregate costs, safe single-column threshold, SPR report.
+ #include "utree.h"
+ 
+ #include <cmath>
+-#include <memory>
+ #include <queue>
+ #include <random>
+ #include <stdexcept>
+@@ -464,91 +462,27 @@
+     }
+   }
+ 
+-  // MY-Lineage. Keep absolute Fitch masks for X over one queue traversal.
+-  // Only the overlay on the common reference is reset between searches.
+-  auto prepare_query_masks() -> void {
+-    if (query_masks_.empty()) {
+-      query_masks_.resize(L_);
+-      endpoint_mismatches_.resize(tree_.arcs.size());
+-      // Missing or third-state observations can require random decisions in
+-      // split_best_arc_inserting_M. Retain the original focal-map writes for
+-      // these inputs. split_edge itself assigns draws in ascending site order.
+-      for (const auto& tip : tip_descs_) {
+-        if (not tip.missations.intervals.empty()) { replay_maps_ = true; break; }
+-        for (const auto& sd : tip.seq_deltas) {
+-          auto& alt = query_masks_[sd.site];
+-          if (alt && alt != to_seq_letter(sd.to)) { replay_maps_ = true; break; }
+-          alt = to_seq_letter(sd.to);
+-        }
+-        if (replay_maps_) { break; }
+-      }
+-      for (int s = 0; s < L_; ++s) { query_masks_[s] = to_seq_letter(tree_.ref_sequence[s]); }
+-    }
+-    auto put = [&](Site_index s, Seq_letter mask) {
+-      query_masks_[s] = mask;
+-      query_touched_.push_back(s);
+-    };
+-    for (const auto& [s, d] : tree_.deltas_ref_to_focus) { put(s, to_seq_letter(d.to)); }
+-    for (const auto& [s, d] : fitch_X_.resolved_deltas_) { put(s, to_seq_letter(d.to)); }
+-    for (const auto& [s, mask] : fitch_X_.ambiguous_masks_) { put(s, mask); }
+-    for (auto [from, to] : fitch_X_.uninformative_sites_) {
+-      std::fill(query_masks_.begin() + from, query_masks_.begin() + to, Seq_letters::N);
+-    }
+-  }
+-
+-  auto reset_query_masks() -> void {
+-    for (auto s : query_touched_) { query_masks_[s] = to_seq_letter(tree_.ref_sequence[s]); }
+-    query_touched_.clear();
+-    for (auto [from, to] : fitch_X_.uninformative_sites_) {
+-      for (auto s = from; s < to; ++s) { query_masks_[s] = to_seq_letter(tree_.ref_sequence[s]); }
+-    }
+-  }
+-
+-  // Priority search for an edge to attach X. Keep the upstream threshold,
+-  // heap comparator, insertion order, tie list and number of RNG draws.
+-  // Return {k_no_arc, cost} for an isolated starting tip.
++  // Branch-and-bound search for the edge where attaching X introduces the fewest new site
++  // deltas (n_mismatch).  Moves the focus during the search.  Returns {best arc, best cost},
++  // or {k_no_arc, cost} if the tree has no edges (tips_added_ == 1).
+   // Pre: fitch_X_ / n_mismatches_ have been initialized for X, relative to the current focus.
+   auto find_best_attachment_arc() -> std::pair<Arc_index, int> {
+-#ifndef NDEBUG
+-    // In small debug runs follow the same arcs in a separate copy with the
+-    // upstream focal evaluator. It consumes no random draws. In particular,
+-    // this checks the fast path even when the live focus does not move.
+-    std::unique_ptr<Utree_builder> oracle;
+-    if (tree_.num_tips <= 24 && L_ <= 128) {
+-      oracle = std::make_unique<Utree_builder>(*this);
+-    }
+-#endif
+-    prepare_query_masks();
++    // The search explores edges in order of increasing attachment cost (number of new M-X
++    // deltas).  Since the priority queue is a min-heap and costs only increase as we move
++    // away from the optimum, once the cheapest remaining entry exceeds best_cost + threshold,
++    // no remaining entry can improve the best — so we stop.
++
+     auto best_cost = n_mismatches_;
+-    auto threshold = pruning_threshold(best_cost);
+     best_arcs_.clear();
+ 
+-    auto visit = [&](int at_source, Arc_index a) {
+-      // A change opening an allowed state saves one mismatch for this
+-      // attachment and the target. A change closing one only costs the
+-      // target. Unchanged sites retain the incoming endpoint mismatch.
+-      int saves = 0, losses = 0;
+-      for (const auto& [s, d] : tree_.arcs[a].deltas) {
+-        auto mask = query_masks_[s];
+-        bool left = mask & to_seq_letter(d.from);
+-        bool right = mask & to_seq_letter(d.to);
+-        saves += !left && right;
+-        losses += left && !right;
+-      }
+-      int cost = at_source - saves;
+-      endpoint_mismatches_[a] = cost + losses;
+-#ifndef NDEBUG
+-      if (oracle) { CHECK_EQ(cost, oracle->eval_focal_arc(a)); }
+-#endif
++    auto record = [&](int cost, Arc_index a) {
+       if (cost < best_cost) {
+         best_cost = cost;
+-        threshold = pruning_threshold(best_cost);
+         best_arcs_.clear();
+       }
+       if (cost == best_cost) {
+         best_arcs_.push_back(a);
+       }
+-      pq_.push_back({cost, a});
+     };
+ 
+     pq_.clear();
+@@ -556,7 +490,9 @@
+     // Evaluate all arcs outgoing from focus
+     for (auto a : tree_.nodes[tree_.focus].arcs) {
+       if (a != k_no_arc) {
+-        visit(n_mismatches_, a);
++        auto cost = eval_focal_arc(a);
++        record(cost, a);
++        pq_.push_back({cost, a});
+       }
+     }
+     std::make_heap(pq_.begin(), pq_.end(), pq_cmp);
+@@ -567,39 +503,25 @@
+       auto [priority, arc_R] = pq_.back();
+       pq_.pop_back();
+ 
+-      // The upstream adaptive cutoff is heuristic in the presence of homoplasy.
+-      if (priority - best_cost > threshold) {
++      // All remaining entries have priority >= this one; if even this one is too expensive,
++      // no further entry can improve the best
++      if (priority - best_cost > pruning_threshold(best_cost)) {
+         break;
+       }
+ 
+-      auto u = tree_.target(arc_R);
+-      auto at_target = endpoint_mismatches_[arc_R];
+-#ifndef NDEBUG
+-      if (oracle) {
+-        oracle->move_focus_updating_fitch_X(u);
+-        CHECK_EQ(at_target, oracle->n_mismatches_);
+-      }
+-#endif
+-      if (replay_maps_) {
+-        tree_.move_focus_to(u, [&](Arc_index a) {
+-          for (const auto& [s, d] : tree_.arcs[a].deltas) {
+-            if (!is_ambiguous(query_masks_[s])) {
+-              pop_front_site_deltas({s, d.from, d.to}, fitch_X_.resolved_deltas_);
+-            }
+-          }
+-        });
+-        n_mismatches_ = at_target;
+-      }
++      move_focus_updating_fitch_X(tree_.target(arc_R));
+ 
+-      for (auto a : tree_.nodes[u].arcs) {
++      // Evaluate arcs outgoing from the new focus (excluding the one we came from)
++      for (auto a : tree_.nodes[tree_.focus].arcs) {
+         if (a != k_no_arc && a != tree_.mate(arc_R)) {
+-          visit(at_target, a);
++          auto cost = eval_focal_arc(a);
++          record(cost, a);
++          pq_.push_back({cost, a});
+           std::push_heap(pq_.begin(), pq_.end(), pq_cmp);
+         }
+       }
+     }
+ 
+-    reset_query_masks();
+     if (best_arcs_.empty()) {
+       return {k_no_arc, best_cost};
+     }
+@@ -860,10 +782,6 @@
+   absl::flat_hash_map<Site_index, Real_seq_letter> m_overrides_;  // M's non-focus state at candidate-delta sites
+   std::vector<Pq_entry> pq_;             // Min-heap for branch-and-bound search
+   std::vector<Arc_index> best_arcs_;     // Equal-best-cost arcs for random tie-breaking
+-  std::vector<Seq_letter> query_masks_;  // Absolute mask of X at each site
+-  std::vector<Site_index> query_touched_;
+-  std::vector<int> endpoint_mismatches_; // Queue payload indexed by the directed arc
+-  bool replay_maps_ = false;
+ 
+   // Scratch state for pick_random_node_in_component.
+   int component_abort_threshold_ = 0;
